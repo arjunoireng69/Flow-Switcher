@@ -1,0 +1,17 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "FlowStudio",
+  "outputfilename": "FlowStudio",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "frontend:dev:serverUrl": "",
+  "wailsjsdir": "./frontend",
+  "assetdir": "./frontend/dist",
+  "reloaddirs": "./frontend/dist",
+  "debounceMS": 150,
+  "author": {
+    "name": "Flow Studio",
+    "email": ""
+  }
+}

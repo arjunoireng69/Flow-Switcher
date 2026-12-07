@@ -1,0 +1,6 @@
+data/
+downloads/
+build/bin/
+*.exe
+debug_*.png
+frontend/wailsjs/

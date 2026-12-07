@@ -1,0 +1,26 @@
+{
+  "flowUrl": "https://flow.google.com",
+  "chromePaths": [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+  ],
+  "timeouts": {
+    "pageLoadMs": 30000,
+    "uploadWaitMs": 20000,
+    "generationMaxMs": 300000,
+    "pollIntervalMs": 2500
+  },
+  "selectors": {
+    "newProjectButton": "button:has-text('Project baru'), button:has-text('New project'), button:has-text('Proyek baru'), a:has-text('Project baru'), a:has-text('New project')",
+    "modeImageToVideo": "button:has-text('Frames to Video'), button:has-text('Frame ke Video'), button:has-text('Image to Video'), button:has-text('Gambar ke Video'), button:has-text('Video'), [role='tab']:has-text('Video')",
+    "fileInput": "input[type='file'][accept*='image'], input[type='file']",
+    "promptInput": "textarea[placeholder*='Apa yang ingin' i], [contenteditable='true'][data-placeholder*='Apa yang ingin' i], textarea[placeholder*='What do you want' i], textarea[placeholder*='Describe' i], textarea, [contenteditable='true'][role='textbox'], [contenteditable='true']",
+    "settingsButton": "button[aria-label*='Setting' i], button[aria-label*='Setelan' i], button:has-text('Omni'), button:has-text('Veo'), button:has-text('Settings'), button:has-text('Setelan'), button[aria-label*='Model' i]",
+    "generateButton": "button:has-text('arrow_forward'), button[aria-label*='Generate' i], button[aria-label*='Buat' i], button[aria-label*='Kirim' i], button[aria-label*='Send' i], button:has-text('Generate'), button:has-text('Buat')",
+    "videoResult": "video[src], video source[src]",
+    "downloadButton": "button[aria-label*='Download' i], button[aria-label*='Unduh' i], a[download], button:has-text('Download'), button:has-text('Unduh')",
+    "creditBadge": "[data-testid*='credit' i], [aria-label*='credit' i], [aria-label*='kredit' i]",
+    "loggedOutIndicators": "a[href*='accounts.google.com'], button:has-text('Sign in'), button:has-text('Masuk')"
+  }
+}

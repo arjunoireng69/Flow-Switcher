@@ -7,37 +7,64 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 type QueueStatus struct {
-	IsRunning    bool  `json:"isRunning"`
-	CurrentSlot  int   `json:"currentSlot"`
-	PendingSlots []int `json:"pendingSlots"`
+	IsRunning      bool           `json:"isRunning"`
+	CurrentSlot    int            `json:"currentSlot"`
+	RunningSlots   []int          `json:"runningSlots"`
+	PendingSlots   []int          `json:"pendingSlots"`
+	AccountWorkers map[string]int `json:"accountWorkers"` // accountID -> active card slot
+}
+
+type batchAccountUsage struct {
+	Name      string
+	Tier      string
+	Videos    int
+	Spent     int
+	Remaining int
+	HasLive   bool
 }
 
 type QueueManager struct {
-	store *Store
-	bm    *BrowserManager
-	flow  *FlowAutomation
-	emit  EmitFunc
+	store  *Store
+	bm     *BrowserManager
+	flow   *FlowAutomation
+	gemini *GeminiClient
+	emit   EmitFunc
 
-	mu            sync.Mutex
-	queue         []int
-	isRunning     bool
-	currentSlot   int
-	cancelCurrent context.CancelFunc
-	stopRequested bool
+	mu             sync.Mutex
+	queue          []int
+	runningCancels map[int]context.CancelFunc
+	busyAccounts   map[string]int // accountID -> slot
+	slotSeq        map[int]int    // slot -> strictly ordered output sequence (01., 02., 03., ...)
+	failedSeq      map[int]int    // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
+	batchUsage     map[string]*batchAccountUsage
+	batchStartTime time.Time
+	stopRequested  bool
+
+	geminiMu       sync.Mutex
+	lastGeminiCall time.Time
 }
 
 func NewQueueManager(store *Store, bm *BrowserManager, flow *FlowAutomation, emit EmitFunc) *QueueManager {
 	return &QueueManager{
-		store: store,
-		bm:    bm,
-		flow:  flow,
-		emit:  emit,
-		queue: []int{},
+		store:          store,
+		bm:             bm,
+		flow:           flow,
+		gemini:         NewGeminiClient(),
+		emit:           emit,
+		queue:          []int{},
+		runningCancels: map[int]context.CancelFunc{},
+		busyAccounts:   map[string]int{},
+		slotSeq:        map[int]int{},
+		failedSeq:      map[int]int{},
+		batchUsage:     map[string]*batchAccountUsage{},
 	}
 }
 
@@ -46,10 +73,29 @@ func (qm *QueueManager) GetStatus() QueueStatus {
 	defer qm.mu.Unlock()
 	pending := make([]int, len(qm.queue))
 	copy(pending, qm.queue)
+
+	running := make([]int, 0, len(qm.runningCancels))
+	for s := range qm.runningCancels {
+		running = append(running, s)
+	}
+	sort.Ints(running)
+
+	current := 0
+	if len(running) > 0 {
+		current = running[0]
+	}
+
+	workers := make(map[string]int, len(qm.busyAccounts))
+	for accID, slot := range qm.busyAccounts {
+		workers[accID] = slot
+	}
+
 	return QueueStatus{
-		IsRunning:    qm.isRunning,
-		CurrentSlot:  qm.currentSlot,
-		PendingSlots: pending,
+		IsRunning:      len(running) > 0 || len(pending) > 0,
+		CurrentSlot:    current,
+		RunningSlots:   running,
+		PendingSlots:   pending,
+		AccountWorkers: workers,
 	}
 }
 
@@ -59,78 +105,178 @@ func (qm *QueueManager) broadcast() {
 	qm.emit("accounts", qm.store.GetAccounts())
 }
 
-func (qm *QueueManager) resolveAccount(card Card) (Account, error) {
+// effectiveCostForAccount returns the actual credits needed on account `a`.
+// For Omni 1.2 Flash Hemat (360p->720p = 11 cr), Non-Pro ("free") accounts cannot use 360p+upscale
+// and automatically fall back to Omni 1.2 Flash Native 720p (30 cr).
+func effectiveCostForAccount(card Card, a Account) int {
+	base := card.CreditsCost
+	if base <= 0 {
+		base = 11
+	}
+	if card.Model == "omniflash-1.2" && card.DownloadUpscale && a.PlanTier == "free" {
+		return 30
+	}
+	return base
+}
+
+func tierPriority(a Account) int {
+	switch a.PlanTier {
+	case "pro":
+		return 0 // Highest priority: uses 11 credits (360p -> 720p upscale)
+	case "":
+		return 1 // Unknown yet: let Flow popover verify Pro vs Non-Pro
+	default:
+		return 2 // Non-Pro ("free"): falls back to 30 credits Native 720p
+	}
+}
+
+// acquireAccountLocked reserves an idle Flow account for `card` so no two workers ever collide on one Chrome profile.
+// Returns (acc, true, nil) when acquired, (zero, false, nil) when eligible accounts exist but are currently busy,
+// or (zero, false, err) when no eligible account exists at all.
+func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (Account, bool, error) {
 	settings := qm.store.GetSettings()
 	accounts := qm.store.GetAccounts()
 	cost := card.CreditsCost
 	if cost <= 0 {
-		cost = 15
+		cost = 11
 	}
 
 	if settings.Mode == "demo" && len(accounts) == 0 {
+		virtualID := fmt.Sprintf("demo-virtual-%d", card.Slot)
+		if qm.busyAccounts[virtualID] != 0 {
+			return Account{}, false, nil
+		}
+		qm.busyAccounts[virtualID] = card.Slot
 		return Account{
-			ID:        "demo-virtual",
-			Name:      "Demo Account",
+			ID:        virtualID,
+			Name:      fmt.Sprintf("Demo Worker #%d", card.Slot),
 			Email:     "demo@flow.local",
 			Credits:   999,
 			Status:    "logged_in",
 			IsVirtual: true,
-		}, nil
+		}, true, nil
 	}
 
 	if len(accounts) == 0 {
-		return Account{}, fmt.Errorf(`Belum ada akun Flow! Tambah minimal 1 akun di sidebar kiri lalu klik "Login / Buka".`)
+		return Account{}, false, fmt.Errorf(`Belum ada akun Flow! Tambah minimal 1 akun di sidebar kiri lalu klik "Login".`)
 	}
 
-	if card.AccountID != "" && card.AccountID != "auto" {
+	// Manual mode: respect the card's explicitly pinned account (if set and not "auto").
+	if settings.RenderMode == "manual" && card.AccountID != "" && card.AccountID != "auto" {
 		pinned, ok := qm.store.GetAccountByID(card.AccountID)
 		if !ok {
-			return Account{}, fmt.Errorf("Akun untuk Kartu %d tidak ditemukan.", card.Slot)
+			return Account{}, false, fmt.Errorf("Akun untuk Kartu %d tidak ditemukan.", card.Slot)
 		}
-		return pinned, nil
+		if tried[pinned.ID] {
+			return Account{}, false, fmt.Errorf(`Kredit akun "%s" untuk Kartu %d sudah habis.`, pinned.Name, card.Slot)
+		}
+		if qm.busyAccounts[pinned.ID] != 0 {
+			// Wait in queue until this specific account finishes its current card
+			return Account{}, false, nil
+		}
+		qm.busyAccounts[pinned.ID] = card.Slot
+		return pinned, true, nil
 	}
 
-	active, ok := qm.store.GetActiveAccount()
-	if !ok {
-		active = accounts[0]
+	// Auto-Switch mode (or unpinned card): pick an available account with sufficient credits.
+	// For the 11-credit Pro preset, prioritize PRO accounts (11 cr) over Non-Pro accounts (30 cr fallback),
+	// and never pick a Non-Pro account with < 30 credits!
+	active, _ := qm.store.GetActiveAccount()
+	hasBusyEligible := false
+	prefersPro := card.Model == "omniflash-1.2" && card.DownloadUpscale
+
+	isEligible := func(a Account) bool {
+		if tried[a.ID] {
+			return false
+		}
+		if settings.Mode == "live" && a.Status != "logged_in" {
+			return false
+		}
+		need := effectiveCostForAccount(card, a)
+		if a.CreditsSynced && a.Credits < need {
+			return false
+		}
+		if !a.CreditsSynced && settings.AutoRotateAccount && a.Credits > 0 && a.Credits < need {
+			return false
+		}
+		return true
 	}
 
-	// Always auto-rotate when active account has fewer credits than needed
-	if (active.CreditsSynced && active.Credits < cost) || (settings.AutoRotateAccount && active.Credits < cost) {
-		var candidate *Account
-		for i := range accounts {
-			a := accounts[i]
-			if a.ID == active.ID {
-				continue
-			}
-			if a.CreditsSynced && a.Credits < cost {
-				continue
-			}
-			if settings.Mode == "live" && a.Status != "logged_in" {
-				continue
-			}
-			if a.Credits >= cost || !a.CreditsSynced {
-				c := a
-				candidate = &c
-				break
-			}
+	// Gather all eligible idle accounts
+	var freeCandidates []Account
+	for _, a := range accounts {
+		if !isEligible(a) {
+			continue
 		}
-		if candidate != nil {
-			_, _ = qm.store.SetActiveAccount(candidate.ID)
-			qm.emit("active_account", candidate.ID)
+		if qm.busyAccounts[a.ID] != 0 {
+			hasBusyEligible = true
+			continue
+		}
+		freeCandidates = append(freeCandidates, a)
+	}
+
+	if len(freeCandidates) > 0 {
+		sort.SliceStable(freeCandidates, func(i, j int) bool {
+			ai, aj := freeCandidates[i], freeCandidates[j]
+			// 1) When using the 11-credit Hemat preset, ALWAYS prefer PRO (11 cr) before Non-Pro (30 cr)!
+			if prefersPro {
+				pi, pj := tierPriority(ai), tierPriority(aj)
+				if pi != pj {
+					return pi < pj
+				}
+			}
+			// 2) Keep active account first in sequential mode (1x)
+			if settings.MaxParallel <= 1 {
+				if ai.ID == active.ID && aj.ID != active.ID {
+					return true
+				}
+				if aj.ID == active.ID && ai.ID != active.ID {
+					return false
+				}
+				return false
+			}
+			// 3) In parallel mode, balance across highest remaining credits first
+			return ai.Credits > aj.Credits
+		})
+
+		pick := freeCandidates[0]
+		if active.ID != "" && active.ID != pick.ID && active.Credits < effectiveCostForAccount(card, active) {
+			_, _ = qm.store.SetActiveAccount(pick.ID)
+			qm.emit("active_account", pick.ID)
 			qm.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf(`[AUTO-SWITCH] Kredit "%s" habis (%d cr) → pindah otomatis ke "%s" (%d cr).`, active.Name, active.Credits, candidate.Name, candidate.Credits),
+				Message: fmt.Sprintf(`[AUTO-SWITCH] Kredit "%s" tidak cukup (%d cr) → pindah otomatis ke "%s" (%d cr).`, active.Name, active.Credits, pick.Name, pick.Credits),
 			})
-			return *candidate, nil
+		}
+		qm.busyAccounts[pick.ID] = card.Slot
+		return pick, true, nil
+	}
+
+	// If eligible accounts exist but all are currently rendering other cards, wait in queue!
+	if hasBusyEligible {
+		return Account{}, false, nil
+	}
+
+	// Fallback for live mode if user has accounts but none marked logged_in yet (let browser check session on first idle account)
+	if settings.Mode == "live" {
+		for _, a := range accounts {
+			need := effectiveCostForAccount(card, a)
+			if tried[a.ID] || (a.CreditsSynced && a.Credits < need) {
+				continue
+			}
+			if qm.busyAccounts[a.ID] != 0 {
+				return Account{}, false, nil
+			}
+			qm.busyAccounts[a.ID] = card.Slot
+			return a, true, nil
 		}
 	}
 
-	return active, nil
+	return Account{}, false, fmt.Errorf("Semua akun yang login kreditnya sudah habis (butuh minimal %d cr Pro / 30 cr Non-Pro).", cost)
 }
 
 func (qm *QueueManager) containsSlotLocked(slot int) bool {
-	if qm.currentSlot == slot {
+	if _, running := qm.runningCancels[slot]; running {
 		return true
 	}
 	for _, s := range qm.queue {
@@ -141,13 +287,52 @@ func (qm *QueueManager) containsSlotLocked(slot int) bool {
 	return false
 }
 
+func (qm *QueueManager) effectiveMaxParallel() int {
+	mp := qm.store.GetSettings().MaxParallel
+	if mp < 1 {
+		return 1
+	}
+	if mp > 5 {
+		return 5
+	}
+	return mp
+}
+
+func (qm *QueueManager) ClearFailedSeq(slot int) {
+	qm.mu.Lock()
+	delete(qm.failedSeq, slot)
+	qm.mu.Unlock()
+}
+
+func (qm *QueueManager) isSeqInUseLocked(seq int) bool {
+	if seq <= 0 {
+		return true
+	}
+	for _, s := range qm.slotSeq {
+		if s == seq {
+			return true
+		}
+	}
+	return SeqExistsInDir(qm.store.GetSettings().DownloadDir, seq)
+}
+
+func (qm *QueueManager) nextBaseSeqLocked() int {
+	base := ScanMaxDownloadSeq(qm.store.GetSettings().DownloadDir)
+	for _, seq := range qm.slotSeq {
+		if seq > base {
+			base = seq
+		}
+	}
+	return base
+}
+
 func (qm *QueueManager) EnqueueSingle(slot int) (QueueStatus, error) {
 	card, ok := qm.store.GetCard(slot)
 	if !ok {
 		return QueueStatus{}, fmt.Errorf("Kartu %d tidak ditemukan", slot)
 	}
-	if card.ImagePath == "" && card.Prompt == "" {
-		return QueueStatus{}, fmt.Errorf("Kartu %d masih kosong! Paste gambar atau isi prompt terlebih dahulu.", slot)
+	if strings.TrimSpace(card.ImagePath) == "" {
+		return QueueStatus{}, fmt.Errorf("Kartu %d belum ada gambar! Upload atau paste gambar dulu sebelum generate.", slot)
 	}
 
 	qm.mu.Lock()
@@ -155,30 +340,43 @@ func (qm *QueueManager) EnqueueSingle(slot int) (QueueStatus, error) {
 		qm.mu.Unlock()
 		return qm.GetStatus(), nil
 	}
-	qm.queue = append(qm.queue, slot)
-	shouldStart := !qm.isRunning
-	if shouldStart {
-		qm.isRunning = true
-		qm.stopRequested = false
+	if len(qm.runningCancels) == 0 && len(qm.queue) == 0 && qm.batchStartTime.IsZero() {
+		qm.batchStartTime = time.Now().Truncate(time.Second)
 	}
+	// If this card previously failed, reuse its exact failed sequence number (e.g. 24) so there is ZERO gap!
+	if prevSeq, hasFailed := qm.failedSeq[slot]; hasFailed && !qm.isSeqInUseLocked(prevSeq) {
+		qm.slotSeq[slot] = prevSeq
+		delete(qm.failedSeq, slot)
+	} else {
+		delete(qm.failedSeq, slot)
+		qm.slotSeq[slot] = qm.nextBaseSeqLocked() + 1
+	}
+	qm.stopRequested = false
+	qm.queue = append(qm.queue, slot)
 	qm.mu.Unlock()
 
 	_, _ = qm.store.UpdateCard(slot, func(c *Card) {
 		c.Status = "queued"
 		c.Progress = 0
 		c.Error = ""
-		c.StatusMessage = "Dalam antrean..."
+		c.StatusMessage = "Menunggu worker..."
 	})
 	qm.broadcast()
-
-	if shouldStart {
-		go qm.processLoop()
-	}
+	qm.dispatch()
 	return qm.GetStatus(), nil
 }
 
+func isCardDoneAndSaved(c Card) bool {
+	if c.Status != "completed" || !c.Downloaded || strings.TrimSpace(c.VideoLocalPath) == "" {
+		return false
+	}
+	if st, err := os.Stat(c.VideoLocalPath); err == nil && st.Size() > 0 {
+		return true
+	}
+	return false
+}
+
 func (qm *QueueManager) EnqueueAllSequential() (QueueStatus, error) {
-	// Ensure auto-download is active for Generate All so files download strictly in card order 1 -> 2 -> 3 -> 4 -> 5
 	if !qm.store.GetSettings().AutoDownload {
 		st := qm.store.UpdateSettings(func(s *Settings) { s.AutoDownload = true })
 		qm.emit("settings", st)
@@ -186,20 +384,50 @@ func (qm *QueueManager) EnqueueAllSequential() (QueueStatus, error) {
 
 	cards := qm.store.GetCards()
 	ready := []int{}
+	hasAnyImage := false
+	skippedDone := 0
 	for _, c := range cards {
-		if (c.ImagePath != "" || c.Prompt != "") && c.Status != "running" {
-			ready = append(ready, c.Slot)
+		if strings.TrimSpace(c.ImagePath) == "" {
+			continue
 		}
+		hasAnyImage = true
+		if c.Status == "running" {
+			continue
+		}
+		// Skip cards whose video is ALREADY completed and saved on disk!
+		if isCardDoneAndSaved(c) {
+			skippedDone++
+			continue
+		}
+		ready = append(ready, c.Slot)
+	}
+	if !hasAnyImage {
+		return QueueStatus{}, fmt.Errorf("Belum ada kartu yang terisi gambar! Upload atau paste gambar di kartu terlebih dahulu.")
 	}
 	if len(ready) == 0 {
-		return QueueStatus{}, fmt.Errorf("Belum ada kartu yang terisi gambar/prompt untuk di-generate.")
+		return QueueStatus{}, fmt.Errorf("Semua kartu yang berisi gambar sudah selesai & tersimpan. Upload gambar baru atau klik Generate di kartu tertentu untuk render ulang.")
 	}
 
+	sort.Ints(ready)
+
 	qm.mu.Lock()
+	if len(qm.runningCancels) == 0 && len(qm.queue) == 0 {
+		qm.batchStartTime = time.Now().Truncate(time.Second)
+	}
+	qm.stopRequested = false
+	nextSeq := qm.nextBaseSeqLocked()
 	added := 0
 	for _, slot := range ready {
 		if qm.containsSlotLocked(slot) {
 			continue
+		}
+		if prevSeq, hasFailed := qm.failedSeq[slot]; hasFailed && !qm.isSeqInUseLocked(prevSeq) {
+			qm.slotSeq[slot] = prevSeq
+			delete(qm.failedSeq, slot)
+		} else {
+			delete(qm.failedSeq, slot)
+			nextSeq++
+			qm.slotSeq[slot] = nextSeq
 		}
 		qm.queue = append(qm.queue, slot)
 		added++
@@ -207,55 +435,66 @@ func (qm *QueueManager) EnqueueAllSequential() (QueueStatus, error) {
 			c.Status = "queued"
 			c.Progress = 0
 			c.Error = ""
-			c.StatusMessage = "Menunggu giliran (Auto Queue)..."
+			c.StatusMessage = "Menunggu giliran..."
 		})
-	}
-	shouldStart := !qm.isRunning && len(qm.queue) > 0
-	if shouldStart {
-		qm.isRunning = true
-		qm.stopRequested = false
 	}
 	qm.mu.Unlock()
 
-	qm.emit("log", LogEntry{
-		Level:   "info",
-		Message: fmt.Sprintf("Auto Queue dimulai untuk %d kartu secara bergantian.", added),
-	})
-	qm.broadcast()
-
-	if shouldStart {
-		go qm.processLoop()
+	mp := qm.effectiveMaxParallel()
+	skipNote := ""
+	if skippedDone > 0 {
+		skipNote = fmt.Sprintf(" (%d kartu sudah tersimpan dilewati)", skippedDone)
 	}
+	if mp > 1 {
+		qm.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("Batch dimulai untuk %d kartu (Mode Paralel maks %dx antar akun berbeda)%s.", added, mp, skipNote),
+		})
+	} else {
+		qm.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("Auto Queue dimulai untuk %d kartu secara bergantian%s.", added, skipNote),
+		})
+	}
+	qm.broadcast()
+	qm.dispatch()
 	return qm.GetStatus(), nil
 }
 
 func (qm *QueueManager) StopQueue() QueueStatus {
 	qm.mu.Lock()
 	qm.stopRequested = true
-	cancelled := append([]int{}, qm.queue...)
+	cancelledPending := append([]int{}, qm.queue...)
 	qm.queue = []int{}
-	cancel := qm.cancelCurrent
+	cancels := make([]context.CancelFunc, 0, len(qm.runningCancels))
+	for _, fn := range qm.runningCancels {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+	}
 	qm.mu.Unlock()
 
-	for _, slot := range cancelled {
+	for _, slot := range cancelledPending {
+		qm.mu.Lock()
+		delete(qm.slotSeq, slot)
+		qm.mu.Unlock()
 		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
 			c.Status = "idle"
 			c.Progress = 0
 			c.StatusMessage = "Antrean dihentikan"
 		})
 	}
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
 	}
-	qm.emit("log", LogEntry{Level: "warn", Message: "Queue dihentikan oleh user."})
+	qm.emit("log", LogEntry{Level: "warn", Message: "Semua antrean & render aktif dihentikan oleh user."})
 	qm.broadcast()
 	return qm.GetStatus()
 }
 
 func (qm *QueueManager) CancelCard(slot int) QueueStatus {
 	qm.mu.Lock()
-	if qm.currentSlot == slot && qm.cancelCurrent != nil {
-		cancel := qm.cancelCurrent
+	if cancel, ok := qm.runningCancels[slot]; ok && cancel != nil {
 		qm.mu.Unlock()
 		cancel()
 		return qm.GetStatus()
@@ -273,6 +512,9 @@ func (qm *QueueManager) CancelCard(slot int) QueueStatus {
 	qm.mu.Unlock()
 
 	if removed {
+		qm.mu.Lock()
+		delete(qm.slotSeq, slot)
+		qm.mu.Unlock()
 		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
 			c.Status = "idle"
 			c.Progress = 0
@@ -283,214 +525,533 @@ func (qm *QueueManager) CancelCard(slot int) QueueStatus {
 	return qm.GetStatus()
 }
 
-func (qm *QueueManager) processLoop() {
-	for {
-		qm.mu.Lock()
-		if qm.stopRequested || len(qm.queue) == 0 {
-			qm.isRunning = false
-			qm.currentSlot = 0
-			qm.stopRequested = false
-			qm.cancelCurrent = nil
-			qm.mu.Unlock()
-			qm.broadcast()
-			return
+type launchedJob struct {
+	slot       int
+	acc        Account
+	ctx        context.Context
+	cancel     context.CancelFunc
+	staggerIdx int
+}
+
+// dispatch inspects the pending queue and launches up to MaxParallel concurrent workers on distinct idle accounts.
+func (qm *QueueManager) dispatch() {
+	maxParallel := qm.effectiveMaxParallel()
+	var toLaunch []launchedJob
+	var immediateErrors []struct {
+		slot int
+		msg  string
+	}
+
+	qm.mu.Lock()
+	if qm.stopRequested {
+		qm.mu.Unlock()
+		return
+	}
+
+	for len(qm.runningCancels) < maxParallel && len(qm.queue) > 0 {
+		launchedAny := false
+		for i := 0; i < len(qm.queue); i++ {
+			slot := qm.queue[i]
+			card, ok := qm.store.GetCard(slot)
+			if !ok {
+				qm.queue = append(qm.queue[:i], qm.queue[i+1:]...)
+				i--
+				continue
+			}
+
+			acc, acquired, err := qm.acquireAccountLocked(card, map[string]bool{})
+			if err != nil {
+				qm.queue = append(qm.queue[:i], qm.queue[i+1:]...)
+				i--
+				immediateErrors = append(immediateErrors, struct {
+					slot int
+					msg  string
+				}{slot: slot, msg: err.Error()})
+				continue
+			}
+			if !acquired {
+				// Account(s) busy for this card right now; check next pending slot
+				continue
+			}
+
+			// Remove slot from queue and register running worker
+			qm.queue = append(qm.queue[:i], qm.queue[i+1:]...)
+			ctx, cancel := context.WithCancel(context.Background())
+			qm.runningCancels[slot] = cancel
+			toLaunch = append(toLaunch, launchedJob{
+				slot:       slot,
+				acc:        acc,
+				ctx:        ctx,
+				cancel:     cancel,
+				staggerIdx: len(toLaunch),
+			})
+			launchedAny = true
+			break
 		}
-		slot := qm.queue[0]
-		qm.queue = qm.queue[1:]
-		qm.currentSlot = slot
-		ctx, cancel := context.WithCancel(context.Background())
-		qm.cancelCurrent = cancel
+		if !launchedAny {
+			break
+		}
+	}
+	qm.mu.Unlock()
+
+	for _, e := range immediateErrors {
+		qm.markCardError(e.slot, e.msg)
+	}
+
+	for _, job := range toLaunch {
+		go qm.runCardWorker(job)
+	}
+}
+
+func (qm *QueueManager) runCardWorker(job launchedJob) {
+	slot := job.slot
+	acc := job.acc
+	ctx := job.ctx
+	cancel := job.cancel
+	defer cancel()
+
+	// Release running slot & account lock cleanly on exit, then dispatch next pending cards!
+	currentAccID := acc.ID
+	defer func() {
+		qm.mu.Lock()
+		delete(qm.runningCancels, slot)
+		delete(qm.slotSeq, slot)
+		if currentAccID != "" && qm.busyAccounts[currentAccID] == slot {
+			delete(qm.busyAccounts, currentAccID)
+		}
+		hasMore := len(qm.queue) > 0 && !qm.stopRequested
+		activeCount := len(qm.runningCancels)
+		var batchSummary string
+		if !hasMore && activeCount == 0 && len(qm.batchUsage) > 0 {
+			totalVideos := 0
+			totalSpent := 0
+			parts := make([]string, 0, len(qm.batchUsage))
+			ids := make([]string, 0, len(qm.batchUsage))
+			for id := range qm.batchUsage {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				u := qm.batchUsage[id]
+				totalVideos += u.Videos
+				totalSpent += u.Spent
+				tierLbl := ""
+				if u.Tier == "pro" {
+					tierLbl = " [PRO]"
+				} else if u.Tier == "free" {
+					tierLbl = " [Non-Pro]"
+				}
+				parts = append(parts, fmt.Sprintf("%s%s: -%d cr (sisa %d)", u.Name, tierLbl, u.Spent, u.Remaining))
+			}
+			batchSummary = fmt.Sprintf("[RINGKASAN KREDIT] %d video selesai • Total habis: %d kredit | %s", totalVideos, totalSpent, strings.Join(parts, " | "))
+			qm.batchUsage = map[string]*batchAccountUsage{}
+		}
 		qm.mu.Unlock()
 
-		card, ok := qm.store.GetCard(slot)
-		if !ok {
-			cancel()
-			continue
+		if batchSummary != "" {
+			qm.emit("log", LogEntry{Level: "success", Message: batchSummary})
 		}
-		settings := qm.store.GetSettings()
+		qm.broadcast()
 
-		var res GenerationResult
-		var acc Account
-		var err error
-		triedAccounts := map[string]bool{}
-
-		for attempt := 0; attempt < 10; attempt++ {
-			acc, err = qm.resolveAccount(card)
-			if err != nil {
-				break
+		if hasMore {
+			settings := qm.store.GetSettings()
+			if activeCount == 0 && settings.DelayBetweenCardsSec > 0 && settings.MaxParallel == 1 {
+				qm.emit("log", LogEntry{
+					Level:   "info",
+					Message: fmt.Sprintf("Jeda %d detik sebelum lanjut ke kartu berikutnya...", settings.DelayBetweenCardsSec),
+				})
+				time.Sleep(time.Duration(settings.DelayBetweenCardsSec) * time.Second)
 			}
-			if triedAccounts[acc.ID] {
-				err = fmt.Errorf("Semua akun yang login kreditnya sudah habis.")
-				break
-			}
-			triedAccounts[acc.ID] = true
+			qm.dispatch()
+		}
+	}()
 
-			_, _ = qm.store.UpdateCard(slot, func(c *Card) {
-				c.Status = "running"
-				c.Progress = 5
-				c.Error = ""
-				c.StartedAt = time.Now().Format(time.RFC3339)
-				c.CompletedAt = ""
-				c.UsedAccountName = acc.Name
-				c.StatusMessage = fmt.Sprintf(`Mulai generate dengan akun "%s"...`, acc.Name)
+	// Recover from any unexpected panic inside a worker so the desktop app NEVER closes silently!
+	defer func() {
+		if r := recover(); r != nil {
+			stack := string(debug.Stack())
+			crashPath := filepath.Join(qm.store.DataDir, "crash.log")
+			_ = os.WriteFile(crashPath, []byte(fmt.Sprintf("[%s] worker Kartu #%d panic: %v\n%s\n", time.Now().Format(time.RFC3339), slot, r, stack)), 0o644)
+			qm.markCardError(slot, fmt.Sprintf("Worker error internal (%v) — detail tersimpan di crash.log", r))
+		}
+	}()
+
+	settings := qm.store.GetSettings()
+
+	// Stagger simultaneous Chrome launches by 2.5s per extra worker in live mode to avoid CPU spike
+	if settings.Mode == "live" && job.staggerIdx > 0 {
+		delay := time.Duration(job.staggerIdx) * 2500 * time.Millisecond
+		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+			c.Status = "running"
+			c.Progress = 2
+			c.UsedAccountName = acc.Name
+			c.StatusMessage = fmt.Sprintf(`Menyiapkan browser "%s"...`, acc.Name)
+		})
+		qm.broadcast()
+		select {
+		case <-ctx.Done():
+			qm.markCardError(slot, "Dibatalkan oleh user")
+			return
+		case <-time.After(delay):
+		}
+	}
+
+	card, ok := qm.store.GetCard(slot)
+	if !ok {
+		return
+	}
+	qm.mu.Lock()
+	assignedSeq := qm.slotSeq[slot]
+	qm.mu.Unlock()
+	if assignedSeq <= 0 {
+		assignedSeq = slot
+	}
+	card.OutputSeq = assignedSeq
+
+	// If PromptMode is "gemini" and this card has an image without a tailored prompt yet,
+	// auto-generate BOTH the product name & prompt via Gemini Vision right before starting Flow!
+	if settings.PromptMode == "gemini" &&
+		card.ImagePath != "" &&
+		strings.TrimSpace(card.PromptOverride) == "" &&
+		strings.TrimSpace(settings.GeminiAPIKey) != "" &&
+		qm.gemini != nil {
+
+		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+			c.Status = "running"
+			c.Progress = 3
+			c.UsedAccountName = acc.Name
+			c.StatusMessage = "Membuat prompt AI (Gemini)..."
+		})
+		qm.broadcast()
+		qm.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("[Kartu %d] Auto-generate prompt dari gambar via Gemini (%s)...", slot, settings.GeminiModel),
+		})
+
+		qm.geminiMu.Lock()
+		if !qm.lastGeminiCall.IsZero() {
+			if gap := 650*time.Millisecond - time.Since(qm.lastGeminiCall); gap > 0 {
+				time.Sleep(gap)
+			}
+		}
+		aiProduct, aiPrompt, gErr := qm.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio)
+		qm.lastGeminiCall = time.Now()
+		qm.geminiMu.Unlock()
+
+		if gErr != nil {
+			if strings.TrimSpace(card.Prompt) == "" {
+				qm.markCardError(slot, "Gagal buat prompt Gemini: "+gErr.Error())
+				return
+			}
+			qm.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[Kartu %d] Gemini gagal (%v) — lanjut pakai prompt utama.", slot, gErr),
 			})
-			qm.broadcast()
-
+		} else if aiPrompt != "" {
+			if updatedCard, errU := qm.store.UpdateCard(slot, func(c *Card) {
+				c.PromptOverride = aiPrompt
+				c.Prompt = aiPrompt
+				if strings.TrimSpace(c.ProductName) == "" && aiProduct != "" {
+					c.ProductName = aiProduct
+				}
+			}); errU == nil {
+				card = updatedCard
+				card.OutputSeq = assignedSeq
+			}
+			qm.emit("cards", qm.store.GetCards())
+			qm.emit("log", LogEntry{
+				Level:   "success",
+				Message: fmt.Sprintf("[Kartu %d] Prompt AI siap (%d karakter)%s.", slot, len(aiPrompt), func() string {
+					if aiProduct != "" {
+						return " • Produk: " + aiProduct
+					}
+					return ""
+				}()),
+			})
+		}
+	} else if card.ImagePath != "" &&
+		strings.TrimSpace(card.ProductName) == "" &&
+		strings.TrimSpace(settings.GeminiAPIKey) != "" &&
+		qm.gemini != nil {
+		// In Manual prompt mode, if a pasted image has no ProductName yet, quickly identify the exact product
+		// via Gemini Vision so both the prompt AND the saved .mp4 filename use the real product name!
+		qm.geminiMu.Lock()
+		if !qm.lastGeminiCall.IsZero() {
+			if gap := 650*time.Millisecond - time.Since(qm.lastGeminiCall); gap > 0 {
+				time.Sleep(gap)
+			}
+		}
+		detectedProd, errP := qm.gemini.IdentifyProductNameFromImage(ctx, settings, card.ImagePath)
+		qm.lastGeminiCall = time.Now()
+		qm.geminiMu.Unlock()
+		if errP == nil && detectedProd != "" {
+			if updatedCard, errU := qm.store.UpdateCard(slot, func(c *Card) {
+				if strings.TrimSpace(c.ProductName) == "" {
+					c.ProductName = detectedProd
+				}
+			}); errU == nil {
+				card = updatedCard
+				card.OutputSeq = assignedSeq
+			}
+			qm.emit("cards", qm.store.GetCards())
 			qm.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf(`[Kartu %d] Mulai generate (%s • %ds • est. %d cr) via "%s" [%s]`, slot, card.Model, card.Duration, card.CreditsCost, acc.Name, settings.Mode),
+				Message: fmt.Sprintf("[Kartu %d] Produk terdeteksi otomatis: %s", slot, detectedProd),
 			})
+		}
+	}
 
-			lastLoggedStage := ""
-			lastPollLogAt := time.Time{}
-			onProgress := func(p int, msg string) {
-				_, _ = qm.store.UpdateCard(slot, func(c *Card) {
-					c.Progress = p
-					c.StatusMessage = msg
-				})
-				qm.emit("cards", qm.store.GetCards())
+	var res GenerationResult
+	var err error
+	triedAccounts := map[string]bool{acc.ID: true}
+	creditsBefore := acc.Credits
+	wasSyncedBefore := acc.CreditsSynced
 
-				isRenderPoll := len(msg) > 20 && (msg[:16] == "Menunggu render ")
-				if isRenderPoll {
-					if time.Since(lastPollLogAt) >= 8*time.Second {
-						lastPollLogAt = time.Now()
-						qm.emit("log", LogEntry{
-							Level:   "info",
-							Message: fmt.Sprintf("[Kartu #%d] %d%% — %s", slot, p, msg),
-						})
-					}
-				} else if msg != lastLoggedStage {
-					lastLoggedStage = msg
+	for attempt := 0; attempt < 10; attempt++ {
+		creditsBefore = acc.Credits
+		wasSyncedBefore = acc.CreditsSynced
+		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+			c.Status = "running"
+			c.Progress = 5
+			c.Error = ""
+			c.StartedAt = time.Now().Format(time.RFC3339)
+			c.CompletedAt = ""
+			c.UsedAccountName = acc.Name
+			c.StatusMessage = fmt.Sprintf(`Mulai generate dengan "%s"...`, acc.Name)
+		})
+		qm.broadcast()
+
+		estCost := effectiveCostForAccount(card, acc)
+		qm.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf(`[Kartu %d] Mulai generate (%s • %ds • est. %d cr) via "%s" [%s]`, slot, card.Model, card.Duration, estCost, acc.Name, settings.Mode),
+		})
+
+		lastLoggedStage := ""
+		lastPollLogAt := time.Time{}
+		onProgress := func(p int, msg string) {
+			_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+				c.Progress = p
+				c.StatusMessage = msg
+			})
+			qm.emit("cards", qm.store.GetCards())
+
+			isRenderPoll := len(msg) > 20 && (msg[:16] == "Menunggu render ")
+			if isRenderPoll {
+				if time.Since(lastPollLogAt) >= 8*time.Second {
+					lastPollLogAt = time.Now()
 					qm.emit("log", LogEntry{
 						Level:   "info",
 						Message: fmt.Sprintf("[Kartu #%d] %d%% — %s", slot, p, msg),
 					})
 				}
-			}
-
-			if settings.Mode == "demo" {
-				res, err = qm.flow.RunDemoGeneration(ctx, card, acc, onProgress)
-			} else {
-				res, err = qm.flow.RunLiveGeneration(ctx, card, acc, onProgress)
-			}
-
-			// If this account ran out of credits mid-flight, automatically switch to the next logged-in account & retry THIS card!
-			if err != nil && errors.Is(err, ErrInsufficientCredits) {
+			} else if msg != lastLoggedStage {
+				lastLoggedStage = msg
 				qm.emit("log", LogEntry{
-					Level:   "warn",
-					Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kehabisan kredit di Flow — mencari akun berikutnya untuk Kartu #%d...`, acc.Name, slot),
+					Level:   "info",
+					Message: fmt.Sprintf("[Kartu #%d] %d%% — %s", slot, p, msg),
 				})
-				continue
 			}
-			break
 		}
-		cancel()
 
-		if err != nil {
-			qm.markCardError(slot, err.Error())
+		if settings.Mode == "demo" {
+			res, err = qm.flow.RunDemoGeneration(ctx, card, acc, onProgress)
 		} else {
-			// Always auto-download sequentially in card order (1 -> 2 -> 3 -> 4 -> 5)
-			// so files are saved in downloads/ immediately as 01 ..., 02 ..., 03 ...
-			finalPath := res.LocalPath
-			downloaded := true
-			if !settings.AutoDownload {
-				downloaded = false
-				cachePath := filepath.Join(qm.store.CacheDir, res.FileName)
-				if copyFile(res.LocalPath, cachePath) == nil {
-					_ = os.Remove(res.LocalPath)
-					finalPath = cachePath
-				}
-			}
+			res, err = qm.flow.RunLiveGeneration(ctx, card, acc, onProgress)
+		}
 
-			if !acc.IsVirtual {
-				cost := card.CreditsCost
-				if cost <= 0 {
-					cost = 15
-				}
-				// First deduct locally for instant UI feedback, then pull the exact live credit balance from Google Flow!
-				updatedAcc, _ := qm.store.UpdateAccount(acc.ID, func(a *Account) {
-					if a.Credits >= cost {
-						a.Credits -= cost
-					} else {
-						a.Credits = 0
-					}
-				})
-				if settings.Mode == "live" && qm.bm != nil {
-					if liveCredits, okLive := qm.bm.RefreshAccountCreditsLive(acc.ID); okLive {
-						updatedAcc.Credits = liveCredits
-						updatedAcc.CreditsSynced = true
-					}
-				}
-				// Keep Flow browser alive while credits remain;
-				// automatically close the account's Flow browser once credits are depleted!
-				if settings.Mode == "live" && qm.bm != nil && updatedAcc.CreditsSynced && updatedAcc.Credits < cost {
-					qm.emit("log", LogEntry{
-						Level:   "info",
-						Message: fmt.Sprintf(`Kredit "%s" habis (sisa %d kredit) — browser Flow otomatis ditutup.`, updatedAcc.Name, updatedAcc.Credits),
-					})
-					qm.bm.CloseChromeOnly(acc.ID)
-				}
-			}
-
-			statusMsg := "Selesai — klik Download untuk simpan ke folder"
-			if downloaded {
-				statusMsg = fmt.Sprintf("Selesai & tersimpan otomatis (%s)", res.FileName)
-			}
-
-			_, _ = qm.store.UpdateCard(slot, func(c *Card) {
-				c.Status = "completed"
-				c.Progress = 100
-				c.StatusMessage = statusMsg
-				c.VideoFileName = res.FileName
-				c.VideoLocalPath = finalPath
-				c.VideoURL = fmt.Sprintf("/media/videos/%d?t=%d", slot, time.Now().UnixMilli())
-				c.Downloaded = downloaded
-				c.CompletedAt = time.Now().Format(time.RFC3339)
-				c.Error = ""
-			})
-
-			qm.store.AddHistory(HistoryEntry{
-				Slot:        slot,
-				Prompt:      card.Prompt,
-				Model:       card.Model,
-				Duration:    card.Duration,
-				CreditsCost: card.CreditsCost,
-				AccountName: acc.Name,
-				FileName:    res.FileName,
-				LocalPath:   finalPath,
-				Downloaded:  downloaded,
-				IsDemo:      res.IsDemo,
-			})
-
+		// Mid-flight insufficient credits: release current account and try switching to another idle account!
+		if err != nil && errors.Is(err, ErrInsufficientCredits) {
 			qm.emit("log", LogEntry{
-				Level:   "success",
-				Message: fmt.Sprintf("[Kartu %d] Selesai! %s", slot, statusMsg),
+				Level:   "warn",
+				Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kehabisan kredit di Flow — mencari akun berikutnya untuk Kartu #%d...`, acc.Name, slot),
 			})
-			if downloaded {
-				qm.emit("auto_download", map[string]any{
-					"slot":     slot,
-					"fileName": res.FileName,
-				})
+			qm.mu.Lock()
+			if currentAccID != "" && qm.busyAccounts[currentAccID] == slot {
+				delete(qm.busyAccounts, currentAccID)
+				currentAccID = ""
 			}
-			qm.broadcast()
+			nextAcc, acquired, acqErr := qm.acquireAccountLocked(card, triedAccounts)
+			qm.mu.Unlock()
+			if acqErr != nil {
+				err = acqErr
+				break
+			}
+			if !acquired {
+				// Re-queue this slot at the front so it retries as soon as another account frees up
+				qm.mu.Lock()
+				if !qm.stopRequested {
+					qm.queue = append([]int{slot}, qm.queue...)
+				}
+				qm.mu.Unlock()
+				_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+					c.Status = "queued"
+					c.Progress = 0
+					c.StatusMessage = "Menunggu akun lain yang luang..."
+				})
+				return
+			}
+			acc = nextAcc
+			currentAccID = nextAcc.ID
+			triedAccounts[nextAcc.ID] = true
+			continue
+		}
+		break
+	}
+
+	if err != nil {
+		// Preserve this card's sequence number so retrying it fills the exact slot (e.g. 24 instead of jumping to 26)!
+		if card.OutputSeq > 0 {
+			qm.mu.Lock()
+			qm.failedSeq[slot] = card.OutputSeq
+			qm.mu.Unlock()
+		}
+		qm.markCardError(slot, err.Error())
+		return
+	}
+	qm.mu.Lock()
+	delete(qm.failedSeq, slot)
+	qm.mu.Unlock()
+
+	finalPath := res.LocalPath
+	downloaded := true
+	if !settings.AutoDownload {
+		downloaded = false
+		cachePath := filepath.Join(qm.store.CacheDir, res.FileName)
+		if copyFile(res.LocalPath, cachePath) == nil {
+			_ = os.Remove(res.LocalPath)
+			finalPath = cachePath
+		}
+	}
+
+	// Align ALL Windows NTFS timestamps (CreationTime, LastAccessTime, LastWriteTime) strictly by
+	// sequence order (01 -> 02 -> 03 -> 04 -> 05) so Explorer NEVER shows 1, 2, 4, 3 regardless of sort mode!
+	qm.mu.Lock()
+	baseTs := qm.batchStartTime
+	qm.mu.Unlock()
+	if baseTs.IsZero() {
+		baseTs = time.Now().Truncate(time.Second)
+	}
+	orderedTs := baseTs.Add(time.Duration(card.OutputSeq) * 2 * time.Second)
+	SetFileOrderedTimes(finalPath, orderedTs)
+
+	actualCost := res.ActualCreditsCost
+	if actualCost <= 0 {
+		actualCost = effectiveCostForAccount(card, acc)
+	}
+
+	if !acc.IsVirtual {
+		updatedAcc, _ := qm.store.UpdateAccount(acc.ID, func(a *Account) {
+			if a.Credits >= actualCost {
+				a.Credits -= actualCost
+			} else {
+				a.Credits = 0
+			}
+		})
+		syncedLiveAfter := false
+		if settings.Mode == "live" && qm.bm != nil {
+			if liveCredits, okLive := qm.bm.RefreshAccountCreditsLive(acc.ID); okLive {
+				updatedAcc.Credits = liveCredits
+				updatedAcc.CreditsSynced = true
+				syncedLiveAfter = true
+				if freshAcc, okF := qm.store.GetAccountByID(acc.ID); okF {
+					updatedAcc = freshAcc
+				}
+			}
 		}
 
-		// Delay before next card
-		qm.mu.Lock()
-		hasMore := len(qm.queue) > 0 && !qm.stopRequested
-		nextSlot := 0
-		if hasMore {
-			nextSlot = qm.queue[0]
+		// Calculate real credits spent from Google Flow live delta when available
+		spent := actualCost
+		sourceTag := "Estimasi"
+		if syncedLiveAfter {
+			sourceTag = "Live Flow"
+			if wasSyncedBefore && creditsBefore > updatedAcc.Credits {
+				spent = creditsBefore - updatedAcc.Credits
+				actualCost = spent
+			}
 		}
-		qm.mu.Unlock()
 
-		if hasMore && settings.DelayBetweenCardsSec > 0 {
+		tierTag := ""
+		if updatedAcc.PlanTier == "pro" {
+			tierTag = " [PRO]"
+		} else if updatedAcc.PlanTier == "free" {
+			tierTag = " [Non-Pro]"
+		}
+		if wasSyncedBefore {
 			qm.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf("Jeda %d detik sebelum lanjut ke Kartu %d...", settings.DelayBetweenCardsSec, nextSlot),
+				Message: fmt.Sprintf("[KREDIT] Kartu #%d (%s%s): habis %d kredit (%d → %d cr | %s)", slot, updatedAcc.Name, tierTag, spent, creditsBefore, updatedAcc.Credits, sourceTag),
 			})
-			time.Sleep(time.Duration(settings.DelayBetweenCardsSec) * time.Second)
+		} else {
+			qm.emit("log", LogEntry{
+				Level:   "info",
+				Message: fmt.Sprintf("[KREDIT] Kartu #%d (%s%s): est. -%d cr • sisa %d cr (%s)", slot, updatedAcc.Name, tierTag, spent, updatedAcc.Credits, sourceTag),
+			})
 		}
+
+		// Record per-account spend for end-of-batch Live Terminal summary
+		qm.mu.Lock()
+		u, exists := qm.batchUsage[acc.ID]
+		if !exists {
+			u = &batchAccountUsage{Name: updatedAcc.Name}
+			qm.batchUsage[acc.ID] = u
+		}
+		u.Tier = updatedAcc.PlanTier
+		u.Videos++
+		u.Spent += spent
+		u.Remaining = updatedAcc.Credits
+		u.HasLive = u.HasLive || syncedLiveAfter
+		qm.mu.Unlock()
+
+		nextNeed := effectiveCostForAccount(card, updatedAcc)
+		if settings.Mode == "live" && qm.bm != nil && updatedAcc.CreditsSynced && updatedAcc.Credits < nextNeed {
+			qm.emit("log", LogEntry{
+				Level:   "info",
+				Message: fmt.Sprintf(`Kredit "%s" habis (sisa %d kredit) — browser Flow otomatis ditutup.`, updatedAcc.Name, updatedAcc.Credits),
+			})
+			qm.bm.CloseChromeOnly(acc.ID)
+		}
+	}
+
+	statusMsg := "Selesai — klik Download untuk simpan ke folder"
+	if downloaded {
+		statusMsg = fmt.Sprintf("Tersimpan (%s)", res.FileName)
+	}
+
+	_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+		c.Status = "completed"
+		c.Progress = 100
+		c.StatusMessage = statusMsg
+		c.VideoFileName = res.FileName
+		c.VideoLocalPath = finalPath
+		c.VideoURL = fmt.Sprintf("/media/videos/%d?t=%d", slot, time.Now().UnixMilli())
+		c.Downloaded = downloaded
+		c.CompletedAt = time.Now().Format(time.RFC3339)
+		c.Error = ""
+	})
+
+	qm.store.AddHistory(HistoryEntry{
+		Slot:        slot,
+		Prompt:      card.Prompt,
+		Model:       card.Model,
+		Duration:    card.Duration,
+		CreditsCost: actualCost,
+		AccountName: acc.Name,
+		FileName:    res.FileName,
+		LocalPath:   finalPath,
+		Downloaded:  downloaded,
+		IsDemo:      res.IsDemo,
+	})
+
+	qm.emit("log", LogEntry{
+		Level:   "success",
+		Message: fmt.Sprintf("[Kartu %d] Selesai! %s", slot, statusMsg),
+	})
+	if downloaded {
+		qm.emit("auto_download", map[string]any{
+			"slot":     slot,
+			"fileName": res.FileName,
+		})
 	}
 }
 

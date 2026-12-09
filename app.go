@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +20,16 @@ import (
 )
 
 type App struct {
-	ctx   context.Context
-	store *internal.Store
-	bm    *internal.BrowserManager
-	flow  *internal.FlowAutomation
-	queue *internal.QueueManager
+	ctx    context.Context
+	store  *internal.Store
+	bm     *internal.BrowserManager
+	flow   *internal.FlowAutomation
+	queue  *internal.QueueManager
+	gemini *internal.GeminiClient
 
-	logMu sync.Mutex
-	logs  []internal.LogEntry
+	logMu  sync.Mutex
+	emitMu sync.Mutex
+	logs   []internal.LogEntry
 }
 
 func NewApp() *App {
@@ -45,6 +48,7 @@ func NewApp() *App {
 	a.bm = internal.NewBrowserManager(a.store, a.emit)
 	a.flow = internal.NewFlowAutomation(a.store, a.bm, a.emit)
 	a.queue = internal.NewQueueManager(a.store, a.bm, a.flow, a.emit)
+	a.gemini = internal.NewGeminiClient()
 	return a
 }
 
@@ -75,6 +79,17 @@ func (a *App) emit(event string, data any) {
 		}
 	}
 	if a.ctx != nil {
+		a.emitMu.Lock()
+		defer a.emitMu.Unlock()
+		defer func() {
+			if r := recover(); r != nil {
+				_ = os.WriteFile(
+					filepath.Join(a.store.DataDir, "crash.log"),
+					[]byte(fmt.Sprintf("[%s] emit panic: %v\n%s\n", time.Now().Format(time.RFC3339), r, string(debug.Stack()))),
+					0o644,
+				)
+			}
+		}()
 		wailsRuntime.EventsEmit(a.ctx, event, data)
 	}
 }
@@ -119,14 +134,20 @@ type AccountInput struct {
 	Email           string `json:"email"`
 	Credits         int    `json:"credits"`
 	CreditResetInfo string `json:"creditResetInfo"`
+	PlanTier        string `json:"planTier"` // "" | "pro" | "free"
 	Notes           string `json:"notes"`
 }
 
 func (a *App) AddAccount(in AccountInput) map[string]any {
 	acc := a.store.AddAccount(in.Name, in.Email, in.Credits, in.Notes)
-	if strings.TrimSpace(in.CreditResetInfo) != "" {
+	if strings.TrimSpace(in.CreditResetInfo) != "" || in.PlanTier == "pro" || in.PlanTier == "free" {
 		acc, _ = a.store.UpdateAccount(acc.ID, func(ac *internal.Account) {
-			ac.CreditResetInfo = strings.TrimSpace(in.CreditResetInfo)
+			if strings.TrimSpace(in.CreditResetInfo) != "" {
+				ac.CreditResetInfo = strings.TrimSpace(in.CreditResetInfo)
+			}
+			if in.PlanTier == "pro" || in.PlanTier == "free" {
+				ac.PlanTier = in.PlanTier
+			}
 		})
 	}
 	a.emit("accounts", a.store.GetAccounts())
@@ -151,6 +172,9 @@ func (a *App) UpdateAccount(id string, in AccountInput) (internal.Account, error
 			ac.CreditsSynced = true
 		}
 		ac.CreditResetInfo = strings.TrimSpace(in.CreditResetInfo)
+		if in.PlanTier == "" || in.PlanTier == "pro" || in.PlanTier == "free" {
+			ac.PlanTier = in.PlanTier
+		}
 		ac.Notes = strings.TrimSpace(in.Notes)
 	})
 	if err != nil {
@@ -236,21 +260,41 @@ func (a *App) UpdateSettings(st internal.Settings) internal.Settings {
 		if st.Mode != "" {
 			cur.Mode = st.Mode
 		}
+		if st.RenderMode == "auto" || st.RenderMode == "manual" {
+			cur.RenderMode = st.RenderMode
+		}
+		if st.MaxParallel >= 1 && st.MaxParallel <= 5 {
+			cur.MaxParallel = st.MaxParallel
+		}
 		cur.HeadlessGenerate = st.HeadlessGenerate
 		cur.AutoDownload = st.AutoDownload
 		cur.AutoRotateAccount = st.AutoRotateAccount
 		cur.MasterPrompt = st.MasterPrompt
+		if st.PromptMode == "manual" || st.PromptMode == "gemini" {
+			cur.PromptMode = st.PromptMode
+		}
+		cur.GeminiAPIKey = strings.TrimSpace(st.GeminiAPIKey)
+		if strings.TrimSpace(st.GeminiModel) != "" {
+			cur.GeminiModel = strings.TrimSpace(st.GeminiModel)
+		}
+		if st.GeminiLanguage == "en" || st.GeminiLanguage == "id" {
+			cur.GeminiLanguage = st.GeminiLanguage
+		}
+		if strings.TrimSpace(st.GeminiStyle) != "" {
+			cur.GeminiStyle = strings.TrimSpace(st.GeminiStyle)
+		}
+		cur.GeminiCustomPrompt = strings.TrimSpace(st.GeminiCustomPrompt)
+		cur.GeminiAutoOnUpload = st.GeminiAutoOnUpload
 		if strings.TrimSpace(st.DownloadDir) != "" {
 			cur.DownloadDir = strings.TrimSpace(st.DownloadDir)
 		}
 		cur.ChromePath = strings.TrimSpace(st.ChromePath)
 		if st.DefaultModel != "" {
 			preset := internal.PresetByID(st.DefaultModel)
-			cur.DefaultModel = preset.ID
-			cur.DefaultDuration = preset.DefaultDuration
-			cur.DefaultCreditsCost = preset.DefaultCredits
-			cur.DefaultAspectRatio = preset.DefaultAspectRatio
-			cur.DefaultResolution = preset.DefaultResolution
+			internal.ApplyPresetToSettings(cur, preset)
+		}
+		if st.DefaultAspectRatio == "9:16" || st.DefaultAspectRatio == "16:9" {
+			cur.DefaultAspectRatio = st.DefaultAspectRatio
 		}
 		cur.DefaultNativeAudio = st.DefaultNativeAudio
 		if st.DelayBetweenCardsSec >= 0 {
@@ -326,6 +370,113 @@ func (a *App) UpdateCardPromptOverride(slot int, promptOverride string) (interna
 	return card, nil
 }
 
+func (a *App) UpdateCardProductName(slot int, productName string) (internal.Card, error) {
+	card, err := a.store.UpdateCard(slot, func(c *internal.Card) {
+		c.ProductName = strings.TrimSpace(productName)
+	})
+	if err != nil {
+		return internal.Card{}, err
+	}
+	a.emit("cards", a.store.GetCards())
+	return card, nil
+}
+
+func (a *App) UpdateCardAccount(slot int, accountID string) (internal.Card, error) {
+	if strings.TrimSpace(accountID) == "" {
+		accountID = "auto"
+	}
+	card, err := a.store.UpdateCard(slot, func(c *internal.Card) {
+		c.AccountID = accountID
+	})
+	if err != nil {
+		return internal.Card{}, err
+	}
+	a.emit("cards", a.store.GetCards())
+	return card, nil
+}
+
+func (a *App) PickCardImagesBulk() ([]internal.Card, error) {
+	if a.ctx == nil {
+		return nil, fmt.Errorf("context belum siap")
+	}
+	paths, err := wailsRuntime.OpenMultipleFilesDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Pilih 1–5 Gambar Produk",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Gambar (*.png;*.jpg;*.jpeg;*.webp)", Pattern: "*.png;*.jpg;*.jpeg;*.webp"},
+		},
+	})
+	if err != nil || len(paths) == 0 {
+		return a.store.GetCards(), err
+	}
+
+	cards := a.store.GetCards()
+	// Fill empty slots first; if all slots are filled, overwrite sequentially from slot 1
+	targetSlots := []int{}
+	for _, c := range cards {
+		if c.ImagePath == "" && c.Status != "running" {
+			targetSlots = append(targetSlots, c.Slot)
+		}
+	}
+	if len(targetSlots) == 0 {
+		for _, c := range cards {
+			if c.Status != "running" {
+				targetSlots = append(targetSlots, c.Slot)
+			}
+		}
+	}
+
+	loaded := 0
+	for i, srcPath := range paths {
+		if i >= len(targetSlots) {
+			break
+		}
+		raw, errR := os.ReadFile(srcPath)
+		if errR != nil {
+			continue
+		}
+		slot := targetSlots[i]
+		fileName := filepath.Base(srcPath)
+		ext := filepath.Ext(fileName)
+		if ext == "" {
+			ext = ".png"
+		}
+		storedName := fmt.Sprintf("card%d_%d%s", slot, time.Now().UnixMilli()+int64(i), ext)
+		fullPath := filepath.Join(a.store.UploadsDir, storedName)
+		if errW := os.WriteFile(fullPath, raw, 0o644); errW != nil {
+			continue
+		}
+		mediaURL := "/media/uploads/" + storedName
+		autoProd := internal.ExtractProductNameFromFilename(fileName)
+		_, _ = a.store.UpdateCard(slot, func(c *internal.Card) {
+			c.ImagePath = fullPath
+			c.ImageURL = mediaURL
+			c.ImageName = fileName
+			c.ProductName = autoProd
+			// New image loaded -> reset previous completed/error render state so Generate All includes this card!
+			c.Status = "idle"
+			c.Progress = 0
+			c.StatusMessage = "Siap"
+			c.Error = ""
+			c.VideoFileName = ""
+			c.VideoURL = ""
+			c.VideoLocalPath = ""
+			c.Downloaded = false
+		})
+		a.queue.ClearFailedSeq(slot)
+		loaded++
+	}
+
+	updated := a.store.GetCards()
+	a.emit("cards", updated)
+	if loaded > 0 {
+		a.emit("log", internal.LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("%d gambar berhasil dimuat ke kartu render.", loaded),
+		})
+	}
+	return updated, nil
+}
+
 func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.Card, error) {
 	if idx := strings.Index(base64Data, ","); idx != -1 {
 		base64Data = base64Data[idx+1:]
@@ -345,6 +496,7 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 	}
 
 	mediaURL := "/media/uploads/" + storedName
+	autoProd := internal.ExtractProductNameFromFilename(fileName)
 	card, err := a.store.UpdateCard(slot, func(c *internal.Card) {
 		c.ImagePath = fullPath
 		c.ImageURL = mediaURL
@@ -353,19 +505,42 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 		} else {
 			c.ImageName = storedName
 		}
+		c.ProductName = autoProd
+		// New image uploaded/pasted -> clear previous completed/error state so Generate All renders it cleanly!
+		c.Status = "idle"
+		c.Progress = 0
+		c.StatusMessage = "Siap"
+		c.Error = ""
+		c.VideoFileName = ""
+		c.VideoURL = ""
+		c.VideoLocalPath = ""
+		c.Downloaded = false
 	})
 	if err != nil {
 		return internal.Card{}, err
 	}
+	a.queue.ClearFailedSeq(slot)
 	a.emit("cards", a.store.GetCards())
 	return card, nil
 }
 
 func (a *App) RemoveCardImage(slot int) (internal.Card, error) {
+	a.queue.ClearFailedSeq(slot)
 	card, err := a.store.UpdateCard(slot, func(c *internal.Card) {
 		c.ImagePath = ""
 		c.ImageURL = ""
 		c.ImageName = ""
+		c.ProductName = ""
+		if c.Status != "running" {
+			c.Status = "idle"
+			c.Progress = 0
+			c.StatusMessage = "Siap"
+			c.Error = ""
+			c.VideoFileName = ""
+			c.VideoURL = ""
+			c.VideoLocalPath = ""
+			c.Downloaded = false
+		}
 	})
 	if err != nil {
 		return internal.Card{}, err
@@ -376,12 +551,187 @@ func (a *App) RemoveCardImage(slot int) (internal.Card, error) {
 
 func (a *App) ResetCard(slot int) (internal.Card, error) {
 	a.queue.CancelCard(slot)
+	a.queue.ClearFailedSeq(slot)
 	card, err := a.store.ResetCard(slot)
 	if err != nil {
 		return internal.Card{}, err
 	}
 	a.emit("cards", a.store.GetCards())
 	return card, nil
+}
+
+// ClearAllCardImages clears uploaded images & render results across all non-running cards in one click.
+func (a *App) ClearAllCardImages() []internal.Card {
+	cleared := 0
+	for _, c := range a.store.GetCards() {
+		if c.Status == "running" {
+			continue
+		}
+		if c.ImagePath != "" || c.VideoLocalPath != "" || c.ProductName != "" || c.PromptOverride != "" {
+			a.queue.CancelCard(c.Slot)
+			a.queue.ClearFailedSeq(c.Slot)
+			_, _ = a.store.ResetCard(c.Slot)
+			cleared++
+		}
+	}
+	updated := a.store.GetCards()
+	a.emit("cards", updated)
+	if cleared > 0 {
+		a.emit("log", internal.LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("Semua gambar dibersihkan (%d kartu direset untuk batch baru).", cleared),
+		})
+	}
+	return updated
+}
+
+// --- Gemini AI Prompt Generator ---
+
+func (a *App) TestGeminiKey(apiKey, model string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	msg, err := a.gemini.TestKey(ctx, apiKey, model)
+	if err != nil {
+		a.emit("log", internal.LogEntry{Level: "error", Message: "Tes Gemini API Key gagal: " + err.Error()})
+		return "", err
+	}
+	a.emit("log", internal.LogEntry{Level: "success", Message: msg})
+	return msg, nil
+}
+
+func (a *App) ListGeminiModels(apiKey string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return a.gemini.ListModels(ctx, apiKey)
+}
+
+func (a *App) IdentifyCardProductName(slot int) (internal.Card, error) {
+	card, ok := a.store.GetCard(slot)
+	if !ok || card.ImagePath == "" {
+		return card, nil
+	}
+	if strings.TrimSpace(card.ProductName) != "" {
+		return card, nil
+	}
+	settings := a.store.GetSettings()
+	if strings.TrimSpace(settings.GeminiAPIKey) == "" {
+		return card, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	name, err := a.gemini.IdentifyProductNameFromImage(ctx, settings, card.ImagePath)
+	if err != nil || name == "" {
+		return card, err
+	}
+	updated, err := a.store.UpdateCard(slot, func(c *internal.Card) {
+		if strings.TrimSpace(c.ProductName) == "" {
+			c.ProductName = name
+		}
+	})
+	if err != nil {
+		return card, err
+	}
+	a.emit("cards", a.store.GetCards())
+	a.emit("log", internal.LogEntry{
+		Level:   "info",
+		Message: fmt.Sprintf("[Gemini] Nama produk Kartu #%d terdeteksi: %s", slot, name),
+	})
+	return updated, nil
+}
+
+func (a *App) GenerateCardPromptAI(slot int) (internal.Card, error) {
+	card, ok := a.store.GetCard(slot)
+	if !ok {
+		return internal.Card{}, fmt.Errorf("Kartu %d tidak ditemukan", slot)
+	}
+	if card.ImagePath == "" {
+		return internal.Card{}, fmt.Errorf("Upload gambar di Kartu %d dulu sebelum membuat prompt AI.", slot)
+	}
+	settings := a.store.GetSettings()
+	if strings.TrimSpace(settings.GeminiAPIKey) == "" {
+		return internal.Card{}, fmt.Errorf("Gemini API Key belum diisi. Buka Settings untuk mengaturnya.")
+	}
+
+	a.emit("log", internal.LogEntry{
+		Level:   "info",
+		Message: fmt.Sprintf("[Gemini] Menganalisis gambar Kartu #%d (%s)...", slot, settings.GeminiModel),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	productName, promptText, err := a.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio)
+	if err != nil {
+		a.emit("log", internal.LogEntry{Level: "error", Message: fmt.Sprintf("[Gemini] Kartu #%d gagal: %v", slot, err)})
+		return internal.Card{}, err
+	}
+
+	updated, err := a.store.UpdateCard(slot, func(c *internal.Card) {
+		c.PromptOverride = promptText
+		c.Prompt = promptText
+		if strings.TrimSpace(c.ProductName) == "" && productName != "" {
+			c.ProductName = productName
+		}
+	})
+	if err != nil {
+		return internal.Card{}, err
+	}
+	a.emit("cards", a.store.GetCards())
+	a.emit("log", internal.LogEntry{
+		Level:   "success",
+		Message: fmt.Sprintf("[Gemini] Kartu #%d siap%s.", slot, func() string {
+			if productName != "" {
+				return " • Produk: " + productName
+			}
+			return ""
+		}()),
+	})
+	return updated, nil
+}
+
+func (a *App) GenerateAllPromptsAI() ([]internal.Card, error) {
+	settings := a.store.GetSettings()
+	if strings.TrimSpace(settings.GeminiAPIKey) == "" {
+		return nil, fmt.Errorf("Gemini API Key belum diisi. Buka Settings untuk memasukkan API Key.")
+	}
+
+	cards := a.store.GetCards()
+	targets := []int{}
+	for _, c := range cards {
+		if c.ImagePath != "" && c.Status != "running" {
+			targets = append(targets, c.Slot)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("Belum ada kartu yang terisi gambar untuk dibuatkan prompt AI.")
+	}
+
+	a.emit("log", internal.LogEntry{
+		Level:   "info",
+		Message: fmt.Sprintf("[Gemini] Membuat prompt AI untuk %d kartu...", len(targets)),
+	})
+
+	succeeded := 0
+	var lastErr error
+	for idx, slot := range targets {
+		if idx > 0 {
+			time.Sleep(650 * time.Millisecond)
+		}
+		if _, err := a.GenerateCardPromptAI(slot); err != nil {
+			lastErr = err
+			continue
+		}
+		succeeded++
+	}
+
+	updated := a.store.GetCards()
+	if succeeded == 0 && lastErr != nil {
+		return updated, lastErr
+	}
+	a.emit("log", internal.LogEntry{
+		Level:   "success",
+		Message: fmt.Sprintf("[Gemini] Selesai membuat prompt AI untuk %d/%d kartu.", succeeded, len(targets)),
+	})
+	return updated, nil
 }
 
 // --- Queue & Downloads ---

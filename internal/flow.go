@@ -24,56 +24,236 @@ import (
 	cdppage "github.com/chromedp/cdproto/page"
 	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
+	"github.com/chromedp/chromedp/kb"
 )
 
 var (
 	ErrInsufficientCredits = errors.New("kredit Google Flow tidak cukup")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
+
+	outputNameMu        sync.Mutex
+	reservedOutputPaths = map[string]bool{}
 )
+
+var (
+	reRatio916     = regexp.MustCompile(`\b9\s*:\s*16\b`)
+	reRatio169     = regexp.MustCompile(`\b16\s*:\s*9\b`)
+	reVertWord     = regexp.MustCompile(`(?i)\b(vertical|portrait|potret)\b`)
+	reHorizWord    = regexp.MustCompile(`(?i)\b(horizontal|landscape|widescreen|lanskap)\b`)
+	reDurationWord = regexp.MustCompile(`(?i)\b(\d{1,2})\s*[- ]?(seconds?|sec|dtk|detik)\b`)
+	reLeadingSeq   = regexp.MustCompile(`^(\d{1,4})[.\s_-]+`)
+)
+
+// alignPromptWithCardSettings keeps prompt orientation & duration cues aligned with the card's active Flow settings.
+func alignPromptWithCardSettings(prompt string, card Card) string {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return p
+	}
+	if card.AspectRatio == "16:9" {
+		p = reRatio916.ReplaceAllString(p, "16:9")
+		p = reVertWord.ReplaceAllString(p, "horizontal landscape")
+	} else if card.AspectRatio == "9:16" {
+		p = reRatio169.ReplaceAllString(p, "9:16")
+		p = reHorizWord.ReplaceAllString(p, "vertical portrait")
+	}
+	if card.Duration > 0 {
+		p = reDurationWord.ReplaceAllStringFunc(p, func(m string) string {
+			low := strings.ToLower(m)
+			switch {
+			case strings.Contains(low, "detik"):
+				return fmt.Sprintf("%d detik", card.Duration)
+			case strings.Contains(low, "dtk"):
+				return fmt.Sprintf("%d dtk", card.Duration)
+			case strings.Contains(low, "second"):
+				if strings.Contains(m, "-") {
+					return fmt.Sprintf("%d-second", card.Duration)
+				}
+				return fmt.Sprintf("%d seconds", card.Duration)
+			default:
+				return fmt.Sprintf("%d sec", card.Duration)
+			}
+		})
+	}
+	return strings.Join(strings.Fields(p), " ")
+}
 
 func sanitizeVideoTitle(s string) string {
 	s = invalidFileCharsRe.ReplaceAllString(strings.TrimSpace(s), " ")
 	s = multiSpaceRe.ReplaceAllString(s, " ")
 	s = strings.Trim(s, " .-_")
-	if len(s) > 42 {
-		s = strings.TrimSpace(s[:42])
+	if len(s) > 80 {
+		s = strings.TrimSpace(s[:80])
 	}
 	return s
+}
+
+// sanitizeFlowNativeBase preserves Google Flow's native product filename format (e.g. "Owala_water_bottle_advertisement_f9dbf7df").
+func sanitizeFlowNativeBase(fileName string) string {
+	if strings.TrimSpace(fileName) == "" {
+		return ""
+	}
+	base := strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
+	base = invalidFileCharsRe.ReplaceAllString(strings.TrimSpace(base), "_")
+	base = reLeadingSeq.ReplaceAllString(base, "")
+	base = strings.Trim(base, " .-_")
+	low := strings.ToLower(base)
+	if low == "" || low == "video" || low == "download" || strings.HasPrefix(low, "untitled") {
+		return ""
+	}
+	if len(base) > 90 {
+		base = strings.TrimSpace(base[:90])
+	}
+	return base
+}
+
+// ScanMaxDownloadSeq finds the highest existing leading sequence number (e.g. "01. ...", "10. ...") in downloadDir.
+func ScanMaxDownloadSeq(downloadDir string) int {
+	if strings.TrimSpace(downloadDir) == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(downloadDir)
+	if err != nil {
+		return 0
+	}
+	maxSeq := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if m := reLeadingSeq.FindStringSubmatch(e.Name()); len(m) >= 2 {
+			var n int
+			if _, errS := fmt.Sscanf(m[1], "%d", &n); errS == nil && n > maxSeq {
+				maxSeq = n
+			}
+		}
+	}
+	return maxSeq
+}
+
+// SeqExistsInDir returns true if a file starting with seq (e.g. "24. ...") already exists in downloadDir.
+func SeqExistsInDir(downloadDir string, seq int) bool {
+	if seq <= 0 || strings.TrimSpace(downloadDir) == "" {
+		return false
+	}
+	entries, err := os.ReadDir(downloadDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if m := reLeadingSeq.FindStringSubmatch(e.Name()); len(m) >= 2 {
+			var n int
+			if _, errS := fmt.Sscanf(m[1], "%d", &n); errS == nil && n == seq {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExtractProductNameFromFilename derives a clean product name from an uploaded image filename,
+// returning "" for generic clipboard/screenshot names like paste_*.png, image.png, or Screenshot_*.png.
+func ExtractProductNameFromFilename(fileName string) string {
+	if strings.TrimSpace(fileName) == "" {
+		return ""
+	}
+	base := strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
+	base = strings.ReplaceAll(base, "_", " ")
+	low := strings.ToLower(strings.TrimSpace(base))
+	if low == "" ||
+		strings.HasPrefix(low, "paste ") || strings.HasPrefix(low, "paste_") ||
+		strings.HasPrefix(low, "pasted ") || strings.HasPrefix(low, "pasted_") ||
+		strings.HasPrefix(low, "screenshot") || strings.HasPrefix(low, "img ") ||
+		strings.HasPrefix(low, "card") || low == "image" || low == "photo" || low == "download" {
+		return ""
+	}
+	return sanitizeVideoTitle(base)
+}
+
+// ReserveOutputFilenameWithNative atomically reserves an ordered filename matching Google Flow's
+// product naming style: "01. Owala_water_bottle_advertisement_f9dbf7df.mp4", "02. ...", etc.
+func ReserveOutputFilenameWithNative(downloadDir string, card Card, flowNativeName string) (string, string, func()) {
+	outputNameMu.Lock()
+	defer outputNameMu.Unlock()
+
+	ext := strings.ToLower(filepath.Ext(flowNativeName))
+	if ext != ".mp4" && ext != ".webm" {
+		ext = ".mp4"
+	}
+
+	// Priority: 1) User-edited ProductName, 2) Google Flow's exact native downloaded filename (SS 1!),
+	// 3) Uploaded product image filename, 4) Neutral fallback (never the prompt text).
+	title := sanitizeVideoTitle(card.ProductName)
+	if title == "" {
+		title = sanitizeFlowNativeBase(flowNativeName)
+	}
+	if title == "" {
+		title = ExtractProductNameFromFilename(card.ImageName)
+	}
+	if title == "" {
+		title = fmt.Sprintf("Flow_Video_%d", card.Slot)
+	}
+
+	seq := card.OutputSeq
+	if seq <= 0 {
+		seq = card.Slot
+	}
+	if seq <= 0 {
+		seq = 1
+	}
+	prefix := fmt.Sprintf("%02d. %s", seq, title)
+
+	isTaken := func(full string) bool {
+		key := strings.ToLower(filepath.Clean(full))
+		if reservedOutputPaths[key] {
+			return true
+		}
+		if downloadDir != "" {
+			if _, err := os.Stat(full); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+
+	candidate := prefix + ext
+	fullPath := filepath.Join(downloadDir, candidate)
+	if isTaken(fullPath) {
+		for n := 2; n < 1000; n++ {
+			alt := fmt.Sprintf("%s (%d)%s", prefix, n, ext)
+			altPath := filepath.Join(downloadDir, alt)
+			if !isTaken(altPath) {
+				candidate = alt
+				fullPath = altPath
+				break
+			}
+		}
+	}
+
+	key := strings.ToLower(filepath.Clean(fullPath))
+	reservedOutputPaths[key] = true
+	release := func() {
+		outputNameMu.Lock()
+		delete(reservedOutputPaths, key)
+		outputNameMu.Unlock()
+	}
+	return candidate, fullPath, release
+}
+
+func ReserveOutputFilename(downloadDir string, card Card) (string, string, func()) {
+	return ReserveOutputFilenameWithNative(downloadDir, card, "")
 }
 
 // BuildOutputFilename creates a clean filename without leading 01/02 numbers
 // so the user can rename files manually later. Avoids overwriting if the exact file already exists.
 func BuildOutputFilename(downloadDir string, card Card) string {
-	title := ""
-
-	// Prefer meaningful image filename if user dropped/picked a named file (skip generic paste_*.png)
-	if card.ImageName != "" {
-		base := strings.TrimSuffix(filepath.Base(card.ImageName), filepath.Ext(card.ImageName))
-		low := strings.ToLower(base)
-		if !strings.HasPrefix(low, "paste_") && !strings.HasPrefix(low, "pasted_") && low != "image" {
-			title = sanitizeVideoTitle(base)
-		}
-	}
-	if title == "" {
-		title = sanitizeVideoTitle(card.Prompt)
-	}
-	if title == "" {
-		title = fmt.Sprintf("Flow Video Kartu %d", card.Slot)
-	}
-
-	candidate := title + ".mp4"
-	if downloadDir != "" {
-		if _, err := os.Stat(filepath.Join(downloadDir, candidate)); err == nil {
-			for n := 2; n < 1000; n++ {
-				alt := fmt.Sprintf("%s (%d).mp4", title, n)
-				if _, errAlt := os.Stat(filepath.Join(downloadDir, alt)); os.IsNotExist(errAlt) {
-					return alt
-				}
-			}
-		}
-	}
-	return candidate
+	name, _, release := ReserveOutputFilename(downloadDir, card)
+	release()
+	return name
 }
 
 func createDemoVideoFile(targetPath string, card Card) error {
@@ -103,9 +283,11 @@ func createDemoVideoFile(targetPath string, card Card) error {
 }
 
 type GenerationResult struct {
-	FileName  string
-	LocalPath string
-	IsDemo    bool
+	FileName              string
+	LocalPath             string
+	IsDemo                bool
+	ActualCreditsCost     int
+	UsedFallbackNative720 bool
 }
 
 type ProgressFunc func(progress int, msg string)
@@ -154,12 +336,24 @@ func (fa *FlowAutomation) RunDemoGeneration(ctx context.Context, card Card, acc 
 
 	settings := fa.store.GetSettings()
 	_ = os.MkdirAll(settings.DownloadDir, 0o755)
-	fileName := BuildOutputFilename(settings.DownloadDir, card)
-	localPath := filepath.Join(settings.DownloadDir, fileName)
+	fileName, localPath, releaseName := ReserveOutputFilename(settings.DownloadDir, card)
+	defer releaseName()
 	if err := createDemoVideoFile(localPath, card); err != nil {
 		return GenerationResult{}, err
 	}
-	return GenerationResult{FileName: fileName, LocalPath: localPath, IsDemo: true}, nil
+	actualCost := card.CreditsCost
+	usedFallback := false
+	if card.Model == "omniflash-1.2" && card.DownloadUpscale && acc.PlanTier == "free" {
+		actualCost = 30
+		usedFallback = true
+	}
+	return GenerationResult{
+		FileName:              fileName,
+		LocalPath:             localPath,
+		IsDemo:                true,
+		ActualCreditsCost:     actualCost,
+		UsedFallbackNative720: usedFallback,
+	}, nil
 }
 
 // Helper JS snippet that understands comma-separated CSS selectors AND ":has-text('...')"
@@ -422,22 +616,64 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 	`
 
-	// Prepare model matching list with automatic fallback:
-	// If Omni 1.1 Flash is chosen but unavailable on this account, automatically fall back to Omni 1.2 Flash (10s)!
+	// Prepare model matching list from active preset:
+	preset := PresetByID(card.Model)
 	var modelMatches []string
-	for _, m := range ModelPresets {
-		if m.ID == card.Model {
-			modelMatches = append(modelMatches, m.FlowTextMatch...)
-			break
-		}
-	}
+	modelMatches = append(modelMatches, preset.FlowTextMatch...)
 	if card.Model == "omniflash-1.1" {
 		modelMatches = append(modelMatches, "Omni 1.2 Flash", "Omni Flash 1.2")
 	}
 	modelJSON, _ := json.Marshal(modelMatches)
 
+	renderRes := card.RenderResolution
+	if renderRes == "" {
+		renderRes = preset.RenderResolution
+	}
+	if renderRes == "" || strings.EqualFold(renderRes, "1080p") || strings.EqualFold(renderRes, "4k") {
+		renderRes = "360p"
+	}
+	effectiveUpscale := card.DownloadUpscale
+	if !effectiveUpscale && strings.EqualFold(renderRes, "360p") && strings.EqualFold(card.Resolution, "720p") {
+		effectiveUpscale = true
+	}
+	effectiveCreditsCost := card.CreditsCost
+	if effectiveCreditsCost <= 0 {
+		effectiveCreditsCost = preset.DefaultCredits
+	}
+	usedFallbackNative720 := false
+
+	// If this account is ALREADY known to be Non-Pro ("free") and user chose the 11-credit 360p->720p Omni 1.2 preset:
+	// Non-Pro accounts cannot use 360p+upscale (11 cr) -> automatically fall back to Omni 1.2 Flash 720p Native (30 cr)!
+	if card.Model == "omniflash-1.2" && strings.EqualFold(renderRes, "360p") && acc.PlanTier == "free" {
+		if acc.CreditsSynced && acc.Credits < 30 {
+			return GenerationResult{}, fmt.Errorf(`%w: akun Non-Pro "%s" butuh 30 kredit untuk Omni 1.2 Flash 720p (sisa %d kredit)`, ErrInsufficientCredits, acc.Name, acc.Credits)
+		}
+		renderRes = "720p"
+		effectiveUpscale = false
+		effectiveCreditsCost = 30
+		usedFallbackNative720 = true
+		fa.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf(`[FLOW] Akun "%s" Non-Pro → otomatis pakai Omni 1.2 Flash 720p Native (30 kredit) & download 720p Ukuran asli.`, acc.Name),
+		})
+	}
+	sourceMode := card.SourceMode
+	if sourceMode == "" {
+		sourceMode = preset.FlowSourceMode
+	}
+	if sourceMode == "" {
+		sourceMode = "Bahan"
+	}
+	sourceTokens := []string{sourceMode}
+	if strings.EqualFold(sourceMode, "Bahan") {
+		sourceTokens = append(sourceTokens, "Ingredients")
+	} else if strings.EqualFold(sourceMode, "Frame") {
+		sourceTokens = append(sourceTokens, "Frames")
+	}
+	sourceTokensJSON, _ := json.Marshal(sourceTokens)
+
 	// Detect which Flow UI mode is active:
-	// Mode A: Direct Bottom Composer Bar ("Video · 720p · 10 dtk · x1")
+	// Mode A: Direct Bottom Composer Bar ("Video · 360p · 10 dtk · x1" / SS 1)
 	// Mode B: Right-side Agent Panel ("Sesi tanpa judul" with gear icon -> "Setelan agen" -> "Default video")
 	var settingsPill struct {
 		Found bool    `json:"found"`
@@ -466,67 +702,74 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	})()`, smartDomHelperJS, pickMainComposerJS), &settingsPill))
 
 	if settingsPill.Found {
-		// --- MODE A: Direct Bottom Composer Settings Popover ---
-		onProgress(22, fmt.Sprintf("Mengatur Flow: %s • %s • %ddtk...", card.Model, card.AspectRatio, card.Duration))
+		// --- MODE A: Direct Bottom Composer Settings Popover (SS 1) ---
+		// Exact workflow: Video -> Bahan -> 9:16 -> Model (Omni 1.2 Flash) -> 360p -> Durasi (10 Dtk slider/pill) -> x1
+		onProgress(22, fmt.Sprintf("Mengatur Flow: Video • %s • %s • %s • %ddtk • x1...", sourceMode, card.AspectRatio, renderRes, card.Duration))
 		fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Membuka setelan composer ("%s")...`, settingsPill.Text)})
 		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(settingsPill.X, settingsPill.Y))
 		_ = sleepCtx(ctx, 550*time.Millisecond)
 
-		resLabel := card.Resolution
-		if resLabel == "" || strings.EqualFold(resLabel, "1080p") || strings.EqualFold(resLabel, "4k") {
-			resLabel = "720p"
-		}
-		durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration), "10 dtk", "10s"}
+		durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration)}
 		durTokensJSON, _ := json.Marshal(durTokens)
 
-		// Step A1: Switch from Gambar (Nano Banana) -> Video FIRST and wait 400ms so Video options mount!
+		// Step A1: Switch from Gambar (Nano Banana) -> Video FIRST and wait 450ms so Video options mount!
 		var videoTabClicked string
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
 			const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
 				const r = el.getBoundingClientRect();
-				return r.width > 30 && r.height > 18 && r.top > 60 && r.bottom < window.innerHeight - 60 && !el.disabled;
+				return r.width > 30 && r.height > 18 && r.top > 40 && r.bottom < window.innerHeight - 40 && !el.disabled;
 			});
-			const vid = btns.find(b => (b.innerText || '').trim().toLowerCase() === 'video')
-				|| btns.find(b => { const t = (b.innerText || '').trim().toLowerCase(); return t.length < 20 && t.includes('video'); });
-			if (vid) { vid.click(); return (vid.innerText || '').trim(); }
+			const vid = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === 'video')
+				|| btns.find(b => { const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase(); return t.length < 24 && /\bvideo\b/.test(t) && !t.includes('default'); });
+			if (vid) {
+				const active = vid.getAttribute('aria-selected') === 'true' || vid.getAttribute('aria-pressed') === 'true' || vid.getAttribute('data-state') === 'active' || vid.getAttribute('data-state') === 'on';
+				if (!active) vid.click();
+				return 'Video';
+			}
 			return '';
 		})()`, &videoTabClicked))
 		_ = sleepCtx(ctx, 450*time.Millisecond)
 
-		// Step A2: Click Bahan (Ingredients), Aspect Ratio (9:16), Quality (720p), Duration (10 dtk), Output (x1)
-		var appliedSummary string
+		// Step A2: Click Bahan (Ingredients) and Aspect Ratio (9:16) BEFORE model dropdown
+		var preModelSummary string
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-			const clickExactOrContains = (needles) => {
+			const isSelected = (el) =>
+				el.getAttribute('aria-selected') === 'true' ||
+				el.getAttribute('aria-pressed') === 'true' ||
+				el.getAttribute('aria-checked') === 'true' ||
+				el.getAttribute('data-state') === 'active' ||
+				el.getAttribute('data-state') === 'on';
+			const clickOption = (needles) => {
 				const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
 					const r = el.getBoundingClientRect();
-					return r.width > 20 && r.height > 16 && r.top > 60 && r.bottom < window.innerHeight - 60 && !el.disabled;
+					return r.width > 20 && r.height > 16 && r.top > 40 && r.bottom < window.innerHeight - 40 && !el.disabled;
 				});
 				for (const n of needles) {
 					const low = n.toLowerCase();
-					const hit = btns.find(b => (b.innerText || '').trim().toLowerCase() === low)
+					const hit = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === low)
 						|| btns.find(b => {
-							const t = (b.innerText || '').trim().toLowerCase();
-							return t.length < 35 && t.includes(low);
+							const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+							return t.length > 0 && t.length < 32 && t.includes(low) && !t.includes('kredit') && !t.includes('credit');
 						});
-					if (hit) { hit.click(); return (hit.innerText || '').trim(); }
+					if (hit) {
+						if (!isSelected(hit)) hit.click();
+						return n;
+					}
 				}
 				return '';
 			};
 			const picked = [];
-			picked.push(clickExactOrContains(['Bahan', 'Ingredients']));
-			picked.push(clickExactOrContains([%q]));
-			picked.push(clickExactOrContains([%q, '720p']));
-			picked.push(clickExactOrContains(%s));
-			picked.push(clickExactOrContains(['x1']));
+			picked.push(clickOption(%s));
+			picked.push(clickOption([%q]));
 			return picked.filter(Boolean).join(' | ');
-		})()`, card.AspectRatio, resLabel, string(durTokensJSON)), &appliedSummary))
-		if videoTabClicked != "" {
-			appliedSummary = videoTabClicked + " | " + appliedSummary
-		}
+		})()`, string(sourceTokensJSON), card.AspectRatio), &preModelSummary))
+		_ = sleepCtx(ctx, 300*time.Millisecond)
 
-		// Step A3: Select Model inside the Video settings dropdown (Omni 1.1 Flash -> fallback Omni 1.2 Flash)
+		// Step A3: Select Model inside the Video settings dropdown (e.g. Omni 1.2 Flash or Veo 3.1 - Lite)
+		var pickedModel string
 		var modelDropdown struct {
 			Found bool    `json:"found"`
+			Label string  `json:"label"`
 			X     float64 `json:"x"`
 			Y     float64 `json:"y"`
 		}
@@ -534,50 +777,318 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const btns = Array.from(document.querySelectorAll('button, [role="combobox"], [role="button"]')).filter(el => {
 				const r = el.getBoundingClientRect();
 				const t = (el.innerText || '').toLowerCase();
-				return r.width > 120 && r.height > 20 && r.top > 100 && r.bottom < window.innerHeight - 60 && (t.includes('omni') || t.includes('veo'));
+				return r.width > 120 && r.height > 20 && r.top > 60 && r.bottom < window.innerHeight - 40 && (t.includes('omni') || t.includes('veo'));
 			});
-			if (btns.length === 0) return { found: false, x: 0, y: 0 };
+			if (btns.length === 0) return { found: false, label: '', x: 0, y: 0 };
 			const r = btns[0].getBoundingClientRect();
-			return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+			return { found: true, label: (btns[0].innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40), x: r.left + r.width / 2, y: r.top + r.height / 2 };
 		})()`, &modelDropdown))
 
 		if modelDropdown.Found {
-			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(modelDropdown.X, modelDropdown.Y))
-			_ = sleepCtx(ctx, 450*time.Millisecond)
-			var pickedModel string
-			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-				const cands = %s.map(s => s.toLowerCase());
-				const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button')).filter(el => {
-					const r = el.getBoundingClientRect();
-					return r.width > 80 && r.height > 18 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-				});
-				for (const c of cands) {
-					const hit = opts.find(el => (el.innerText || '').trim().toLowerCase().includes(c));
-					if (hit) { hit.click(); return (hit.innerText || '').trim().slice(0, 35); }
+			alreadyMatchedModel := false
+			lowCurModel := strings.ToLower(modelDropdown.Label)
+			for _, m := range modelMatches {
+				if strings.Contains(lowCurModel, strings.ToLower(m)) {
+					alreadyMatchedModel = true
+					pickedModel = modelDropdown.Label
+					break
 				}
-				return '';
-			})()`, string(modelJSON)), &pickedModel))
-			if pickedModel != "" {
-				appliedSummary += " | " + pickedModel
-				// Re-apply duration & x1 after model change in case switching models reset them
-				_ = sleepCtx(ctx, 300*time.Millisecond)
+			}
+			if !alreadyMatchedModel {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(modelDropdown.X, modelDropdown.Y))
+				_ = sleepCtx(ctx, 450*time.Millisecond)
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-					const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"]')).filter(el => {
+					const cands = %s.map(s => s.toLowerCase());
+					const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button')).filter(el => {
 						const r = el.getBoundingClientRect();
-						return r.width > 20 && r.height > 16 && r.top > 60 && r.bottom < window.innerHeight - 60 && !el.disabled;
+						return r.width > 80 && r.height > 18 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
 					});
-					for (const n of %s) {
-						const hit = btns.find(b => (b.innerText || '').trim().toLowerCase() === n.toLowerCase());
-						if (hit) { hit.click(); break; }
+					for (const c of cands) {
+						const hit = opts.find(el => (el.innerText || '').trim().toLowerCase().includes(c));
+						if (hit) { hit.click(); return (hit.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 35); }
 					}
-					const x1 = btns.find(b => (b.innerText || '').trim().toLowerCase() === 'x1');
-					if (x1) x1.click();
-				})()`, string(durTokensJSON)), nil))
+					return '';
+				})()`, string(modelJSON)), &pickedModel))
+				_ = sleepCtx(ctx, 400*time.Millisecond)
 			}
 		}
 
+		// Step A4: AFTER model is chosen, strictly enforce Bahan, Aspect Ratio (9:16 or 16:9), Render Resolution (360p = 10 cr),
+		// Duration (pill or slider), and Output (x1) using REAL CDP MouseClickXY so Radix/Material toggles ALWAYS stick!
+		ratioNeedles := []string{card.AspectRatio}
+		if card.AspectRatio == "9:16" {
+			ratioNeedles = append(ratioNeedles, "crop_9_16", "portrait", "potret")
+		} else {
+			ratioNeedles = append(ratioNeedles, "crop_16_9", "landscape", "lanskap")
+		}
+		ratioNeedlesJSON, _ := json.Marshal(ratioNeedles)
+
+		type popoverTarget struct {
+			Found    bool    `json:"found"`
+			Selected bool    `json:"selected"`
+			X        float64 `json:"x"`
+			Y        float64 `json:"y"`
+		}
+		var postTargets struct {
+			Source       popoverTarget `json:"source"`
+			Ratio        popoverTarget `json:"ratio"`
+			Res          popoverTarget `json:"res"`
+			Res720       popoverTarget `json:"res720"`
+			Out          popoverTarget `json:"out"`
+			Dur          string        `json:"dur"`
+			CreditNotice string        `json:"creditNotice"`
+			SliderFound  bool          `json:"sliderFound"`
+			SliderCur    int           `json:"sliderCur"`
+			SliderX      float64       `json:"sliderX"`
+			SliderY      float64       `json:"sliderY"`
+		}
+
+		locatePopoverTargetsJS := fmt.Sprintf(`(() => {
+			const isSelected = (el) =>
+				el.getAttribute('aria-selected') === 'true' ||
+				el.getAttribute('aria-pressed') === 'true' ||
+				el.getAttribute('aria-checked') === 'true' ||
+				el.getAttribute('data-state') === 'active' ||
+				el.getAttribute('data-state') === 'on';
+			const popoverBtns = () => Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
+				const r = el.getBoundingClientRect();
+				return r.width > 20 && r.height > 16 && r.top > 20 && r.bottom < window.innerHeight - 20 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+			});
+			const pack = (el, xFrac = 0.5) => {
+				if (!el) return { found: false, selected: false, x: 0, y: 0 };
+				const r = el.getBoundingClientRect();
+				return { found: true, selected: isSelected(el), x: r.left + r.width * xFrac, y: r.top + r.height / 2 };
+			};
+			const btns = popoverBtns();
+
+			// 1) Source mode: Bahan / Ingredients
+			const srcNeedles = %s.map(s => s.toLowerCase());
+			const srcBtn = btns.find(b => {
+				const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+				return t.length > 0 && t.length < 30 && srcNeedles.some(n => t === n || t.includes(n));
+			});
+
+			// 2) Aspect Ratio: 9:16 or 16:9 (handles Material icon text like "crop_9_16 9:16")
+			const ratioNeedles = %s.map(s => s.toLowerCase());
+			const ratioBtns = btns.filter(b => {
+				const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+				return t.length > 0 && t.length < 36 && !t.includes('dtk') && !t.includes('kredit') &&
+					ratioNeedles.some(n => t === n || t.includes(n));
+			});
+			ratioBtns.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+			const ratioBtn = ratioBtns[0] || null;
+
+			// 3) Render Resolution: 360p or 720p (click at xFrac=0.32 so we hit "360p" label, NOT the "(i)" tooltip icon!)
+			const findResBtn = (label) => {
+				const low = label.toLowerCase();
+				const re = new RegExp('(^|\\s)' + low + '(\\b|\\s|$)');
+				const hits = btns.filter(b => {
+					const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+					return t.length > 0 && t.length < 30 && re.test(t) &&
+						!t.includes('dtk') && !t.includes('kredit') && !t.includes('ukuran') &&
+						!t.includes('upgrade') && !t.includes('langganan');
+				});
+				hits.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+				return hits[0] || null;
+			};
+			const resBtn = findResBtn(%q);
+			const res720Btn = findResBtn('720p');
+
+			// 4) Output count: x1
+			const x1Btn = btns.find(b => (b.innerText || '').trim().toLowerCase() === 'x1');
+
+			// 5) Duration: pill or slider
+			let durPicked = '';
+			const targetDur = %d;
+			const durTokens = %s.map(s => s.toLowerCase());
+			const durBtn = btns.find(b => {
+				const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+				return durTokens.includes(t);
+			});
+			if (durBtn) {
+				if (!isSelected(durBtn)) durBtn.click();
+				durPicked = targetDur + ' Dtk';
+			}
+
+			let sliderFound = false, sliderCur = -1, sliderX = 0, sliderY = 0;
+			if (!durPicked) {
+				const rangeEl = Array.from(document.querySelectorAll('input[type="range"]')).find(el => {
+					const r = el.getBoundingClientRect();
+					return r.width > 40 && r.top > 20 && r.bottom < window.innerHeight - 20;
+				});
+				if (rangeEl) {
+					const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+					if (setter) setter.call(rangeEl, String(targetDur));
+					else rangeEl.value = String(targetDur);
+					rangeEl.dispatchEvent(new Event('input', { bubbles: true }));
+					rangeEl.dispatchEvent(new Event('change', { bubbles: true }));
+					durPicked = (rangeEl.value || targetDur) + ' Dtk';
+				} else {
+					const roleSlider = Array.from(document.querySelectorAll('[role="slider"]')).find(el => {
+						const r = el.getBoundingClientRect();
+						return r.width > 4 && r.height > 4 && r.top > 20 && r.bottom < window.innerHeight - 20;
+					});
+					if (roleSlider) {
+						const r = roleSlider.getBoundingClientRect();
+						sliderFound = true;
+						sliderX = r.left + r.width / 2;
+						sliderY = r.top + r.height / 2;
+						const vn = parseInt(roleSlider.getAttribute('aria-valuenow') || '', 10);
+						if (!Number.isNaN(vn)) sliderCur = vn;
+						else {
+							const bodyM = (document.body ? document.body.innerText : '').match(/Durasi[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
+							if (bodyM) sliderCur = parseInt(bodyM[1], 10);
+						}
+						if (sliderCur === targetDur) durPicked = targetDur + ' Dtk';
+					}
+				}
+			}
+
+			const creditM = (document.body ? document.body.innerText : '').match(/(?:Pembuatan akan menggunakan|Generation will use)[^\n]{0,40}/i);
+			const creditNotice = creditM ? creditM[0].trim() : '';
+
+			return {
+				source: pack(srcBtn, 0.5),
+				ratio: pack(ratioBtn, 0.5),
+				res: pack(resBtn, 0.32),
+				res720: pack(res720Btn, 0.5),
+				out: pack(x1Btn, 0.5),
+				dur: durPicked,
+				creditNotice,
+				sliderFound,
+				sliderCur,
+				sliderX,
+				sliderY
+			};
+		})()`, string(sourceTokensJSON), string(ratioNeedlesJSON), renderRes, card.Duration, string(durTokensJSON))
+
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(locatePopoverTargetsJS, &postTargets))
+
+		// Execute real CDP mouse clicks on Bahan, Aspect Ratio (9:16 / 16:9), Render Resolution (360p), and Output (x1)!
+		if postTargets.Source.Found && !postTargets.Source.Selected {
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Source.X, postTargets.Source.Y))
+			_ = sleepCtx(ctx, 220*time.Millisecond)
+		}
+		if postTargets.Ratio.Found && !postTargets.Ratio.Selected {
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Ratio.X, postTargets.Ratio.Y))
+			_ = sleepCtx(ctx, 250*time.Millisecond)
+		}
+		if postTargets.Res.Found && !postTargets.Res.Selected {
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Res.X, postTargets.Res.Y))
+			_ = sleepCtx(ctx, 260*time.Millisecond)
+		}
+		if postTargets.Out.Found && !postTargets.Out.Selected {
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Out.X, postTargets.Out.Y))
+			_ = sleepCtx(ctx, 180*time.Millisecond)
+		}
+
+		// If Durasi is a Radix [role="slider"] and not yet at card.Duration, nudge it via keyboard arrows!
+		if postTargets.SliderFound && postTargets.SliderCur > 0 && postTargets.SliderCur != card.Duration {
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.SliderX, postTargets.SliderY))
+			_ = sleepCtx(ctx, 180*time.Millisecond)
+			curDur := postTargets.SliderCur
+			for step := 0; step < 12 && curDur != card.Duration; step++ {
+				key := kb.ArrowRight
+				if curDur > card.Duration {
+					key = kb.ArrowLeft
+				}
+				_ = chromedp.Run(tabCtx, chromedp.KeyEvent(key))
+				_ = sleepCtx(ctx, 120*time.Millisecond)
+				var nextCur int
+				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+					const s = document.querySelector('[role="slider"]');
+					if (s) {
+						const v = parseInt(s.getAttribute('aria-valuenow') || '', 10);
+						if (!Number.isNaN(v)) return v;
+					}
+					const m = (document.body ? document.body.innerText : '').match(/Durasi[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
+					return m ? parseInt(m[1], 10) : -1;
+				})()`, &nextCur))
+				if nextCur <= 0 || nextCur == curDur {
+					break
+				}
+				curDur = nextCur
+			}
+			postTargets.Dur = fmt.Sprintf("%d Dtk", curDur)
+		}
+
+		// Re-read bottom credit notice & detect Pro vs Non-Pro live from Flow's 360p (10 cr) availability!
+		readCreditNotice := func() string {
+			var cn string
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const m = (document.body ? document.body.innerText : '').match(/(?:Pembuatan akan menggunakan|Generation will use)[^\n]{0,40}/i);
+				return m ? m[0].trim() : '';
+			})()`, &cn))
+			return cn
+		}
+		postTargets.CreditNotice = readCreditNotice()
+		if strings.EqualFold(renderRes, "360p") && strings.Contains(strings.ToLower(postTargets.CreditNotice), "30") && postTargets.Res.Found {
+			fa.emit("log", LogEntry{Level: "warn", Message: "[FLOW] Credit Guard: Flow masih 30 kredit, klik ulang 360p (10 kredit)..."})
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Res.X, postTargets.Res.Y))
+			_ = sleepCtx(ctx, 350*time.Millisecond)
+			postTargets.CreditNotice = readCreditNotice()
+		}
+
+		// Live Pro vs Non-Pro detection for Omni 1.2 Flash 360p (11 cr) workflow:
+		if card.Model == "omniflash-1.2" && strings.EqualFold(renderRes, "360p") {
+			lowCN := strings.ToLower(postTargets.CreditNotice)
+			is360Unavailable := !postTargets.Res.Found || strings.Contains(lowCN, "30")
+			if is360Unavailable {
+				// Confirmed Non-Pro account: 360p (10 cr) is unavailable -> save PlanTier="free" & switch to Omni 1.2 Flash 720p (30 cr)!
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+					a.PlanTier = "free"
+				})
+				fa.emit("accounts", fa.store.GetAccounts())
+
+				if acc.CreditsSynced && acc.Credits < 30 {
+					_ = chromedp.Run(tabCtx, chromedp.Evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`, nil))
+					fa.emit("log", LogEntry{
+						Level:   "warn",
+						Message: fmt.Sprintf(`[FLOW] Akun "%s" terdeteksi Non-Pro (360p tidak tersedia; butuh 30 kredit, sisa %d) → cari akun lain...`, acc.Name, acc.Credits),
+					})
+					return GenerationResult{}, fmt.Errorf(`%w: akun Non-Pro "%s" butuh 30 kredit untuk Omni 1.2 Flash 720p (sisa %d)`, ErrInsufficientCredits, acc.Name, acc.Credits)
+				}
+
+				renderRes = "720p"
+				effectiveUpscale = false
+				effectiveCreditsCost = 30
+				usedFallbackNative720 = true
+				if postTargets.Res720.Found && !postTargets.Res720.Selected {
+					_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Res720.X, postTargets.Res720.Y))
+					_ = sleepCtx(ctx, 260*time.Millisecond)
+					postTargets.CreditNotice = readCreditNotice()
+				}
+				fa.emit("log", LogEntry{
+					Level:   "warn",
+					Message: fmt.Sprintf(`[FLOW] Akun "%s" terdeteksi Non-Pro (360p tidak tersedia) → otomatis pakai Omni 1.2 Flash 720p Native (30 kredit) & download 720p Ukuran asli.`, acc.Name),
+				})
+			} else if postTargets.Res.Found && strings.Contains(lowCN, "10") && acc.PlanTier != "pro" {
+				// Confirmed Pro account: 360p (10 cr) is active!
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+					a.PlanTier = "pro"
+				})
+				fa.emit("accounts", fa.store.GetAccounts())
+				fa.emit("log", LogEntry{
+					Level:   "info",
+					Message: fmt.Sprintf(`[FLOW] Akun "%s" terverifikasi PRO (360p 10 kredit + upscale 720p 1 kredit = 11 kredit).`, acc.Name),
+				})
+			}
+		}
+
+		// Close settings popover cleanly
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`, nil))
 		_ = sleepCtx(ctx, 400*time.Millisecond)
+
+		summaryParts := []string{}
+		for _, p := range []string{videoTabClicked, sourceMode, card.AspectRatio, pickedModel, renderRes, postTargets.Dur, "x1"} {
+			if strings.TrimSpace(p) != "" {
+				summaryParts = append(summaryParts, strings.TrimSpace(p))
+			}
+		}
+		appliedSummary := strings.Join(summaryParts, " | ")
+		if postTargets.CreditNotice != "" {
+			appliedSummary += " (" + postTargets.CreditNotice + ")"
+		}
 		if appliedSummary != "" {
 			fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[FLOW] Setelan Video aktif: %s", appliedSummary)})
 		}
@@ -723,17 +1234,20 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					// 1. Model radio: Omni 1.2 Flash or Veo 3.1 - Lite
 					const pickedModel = clickBest(%s, false);
 					if (pickedModel) res.push(pickedModel);
-					// 2. Rasio aspek: 9:16
+					// 2. Render resolution if shown (360p / 720p)
+					const pickedRes = clickBest([%q], false);
+					if (pickedRes) res.push(pickedRes);
+					// 3. Rasio aspek: 9:16
 					const pickedRatio = clickBest(%s, false);
 					if (pickedRatio) res.push(pickedRatio);
-					// 3. Optional duration if shown
+					// 4. Optional duration if shown
 					const pickedDur = clickBest(%s, true);
 					if (pickedDur) res.push(pickedDur);
-					// 4. Jumlah output: x1
+					// 5. Jumlah output: x1
 					const pickedOut = clickBest(['x1', '1', '1 output'], true);
 					if (pickedOut) res.push('output:' + pickedOut);
 					return res.join(' | ');
-				})()`, string(modelJSON), string(ratioTokJSON), string(durJSON)), &chosenVideoCfg))
+				})()`, string(modelJSON), renderRes, string(ratioTokJSON), string(durJSON)), &chosenVideoCfg))
 
 				if chosenVideoCfg != "" {
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Default video diset: %s", chosenVideoCfg)})
@@ -797,6 +1311,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						return
 					}
 					go func(nodeID cdp.BackendNodeID) {
+						defer func() { _ = recover() }()
 						upCtx, upCancel := context.WithTimeout(tabCtx, 8*time.Second)
 						defer upCancel()
 						if errSet := chromedp.Run(upCtx, dom.SetFileInputFiles([]string{card.ImagePath}).WithBackendNodeID(nodeID)); errSet != nil {
@@ -1033,9 +1548,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 
 	// Step 3: Type prompt RIGHT INSIDE the SAME "Apa yang ingin Anda buat?" composer box as the uploaded image!
-	// Normalize newlines to spaces so Chromium CDP InsertText never breaks Slate/Lexical contenteditable editors.
+	// Align prompt orientation/duration cues with active card settings (e.g. 9:16 Portrait vs 16:9 Landscape, 10s vs 8s)
+	// and normalize newlines to spaces so Chromium CDP InsertText never breaks Slate/Lexical editors.
 	onProgress(54, "Menulis prompt di kotak Flow...")
-	cleanPrompt := strings.Join(strings.Fields(card.Prompt), " ")
+	cleanPrompt := alignPromptWithCardSettings(card.Prompt, card)
 	if cleanPrompt == "" {
 		cleanPrompt = strings.TrimSpace(card.Prompt)
 	}
@@ -1196,7 +1712,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	var netVideoURL string
 	_ = chromedp.Run(tabCtx, network.Enable())
 	chromedp.ListenTarget(tabCtx, func(ev any) {
-		if respEv, ok := ev.(*network.EventResponseReceived); ok {
+		if respEv, ok := ev.(*network.EventResponseReceived); ok && respEv.Response != nil {
 			mime := strings.ToLower(respEv.Response.MimeType)
 			u := respEv.Response.URL
 			lu := strings.ToLower(u)
@@ -1760,8 +2276,20 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				Level:   "warn",
 				Message: fmt.Sprintf("[FLOW] Agen Flow menunggu konfirmasi (%d/3) → mengirim instruksi otomatis untuk langsung buat video...", autoReplyCount),
 			})
-			preset := PresetByID(card.Model)
-			followUp := fmt.Sprintf("Yes, proceed using %s (%ds, %s, %s, 1 output, %d credits) based on the uploaded product image. Generate the video immediately without asking further questions.", preset.Label, preset.DefaultDuration, preset.DefaultAspectRatio, preset.DefaultResolution, preset.DefaultCredits)
+			pFlow := PresetByID(card.Model)
+			modelShort := pFlow.Label
+			if len(pFlow.FlowTextMatch) > 0 {
+				modelShort = pFlow.FlowTextMatch[0]
+			}
+			activeRatio := card.AspectRatio
+			if activeRatio == "" {
+				activeRatio = pFlow.DefaultAspectRatio
+			}
+			activeDur := card.Duration
+			if activeDur <= 0 {
+				activeDur = pFlow.DefaultDuration
+			}
+			followUp := fmt.Sprintf("Yes, proceed using %s (%ds, %s, %s, 1 output, %d credits) based on the uploaded product image. Generate the video immediately without asking further questions.", modelShort, activeDur, activeRatio, pFlow.RenderResolution, pFlow.RenderCredits)
 			var fPos struct {
 				Found bool    `json:"found"`
 				X     float64 `json:"x"`
@@ -1884,8 +2412,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		return GenerationResult{}, fmt.Errorf(`Timeout menunggu video selesai (%d detik). Cek hasil langsung di Flow.`, int(maxWait.Seconds()))
 	}
 
-	// Step 8: Scrape & Download via Flow's context menu (SS 4: Right-click / ⋮ on newest video -> Download -> 720p Ukuran asli)
-	// and save sequentially as "01 <nama video>.mp4", "02 <nama video>.mp4", ...
+	// Step 8: Scrape & Download via Flow's context menu (SS 2: Right-click / ⋮ on newest video -> Download -> 720p Resolusi ditingkatkan · 1 kredit, or Ukuran asli)
 	quality := card.Resolution
 	if quality == "" {
 		quality = settings.DefaultResolution
@@ -1893,11 +2420,21 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	if quality == "" {
 		quality = "720p"
 	}
+	wantUpscale := effectiveUpscale
 
-	onProgress(95, fmt.Sprintf("Mengunduh video (%s)...", quality))
+	dlProgressLabel := fmt.Sprintf("Mengunduh video (%s)...", quality)
+	if wantUpscale {
+		dlProgressLabel = fmt.Sprintf("Upscale & download (%s Resolusi ditingkatkan +1 kredit)...", quality)
+	}
+	onProgress(95, dlProgressLabel)
 	_ = os.MkdirAll(settings.DownloadDir, 0o755)
-	fileName := BuildOutputFilename(settings.DownloadDir, card)
-	localPath := filepath.Join(settings.DownloadDir, fileName)
+	var fileName, localPath string
+	var releaseName func()
+	defer func() {
+		if releaseName != nil {
+			releaseName()
+		}
+	}()
 
 	downloadedViaFlowUI := false
 
@@ -1972,7 +2509,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				const r = el.getBoundingClientRect();
 				if (r.width < 40 || r.height < 18 || r.height > 80 || el.children.length > 5) return false;
 				const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
-				if (!t || t.length > 44 || t.includes('720p') || t.includes('270p') || t.includes('1080p') || t.includes('favorit')) return false;
+				if (!t || t.length > 44 || t.includes('360p') || t.includes('720p') || t.includes('270p') || t.includes('1080p') || t.includes('favorit')) return false;
 				return t === 'download' || t === 'unduh' || t.includes('download') || t.includes('unduh');
 			});
 			if (items.length === 0) return { found: false, label: '', x: 0, y: 0 };
@@ -2010,25 +2547,13 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 
 		if dlMenuPos.Found {
-			// Hover AND click "Download ▸" to open the 270p / 720p Ukuran asli / 1080p / 4K submenu (SS 4!)
+			// Hover AND click "Download ▸" to open the 270p / 360p Ukuran asli / 720p Resolusi ditingkatkan submenu (SS 2!)
 			_ = chromedp.Run(tabCtx,
 				cdpinput.DispatchMouseEvent(cdpinput.MouseMoved, dlMenuPos.X, dlMenuPos.Y),
 			)
 			_ = sleepCtx(ctx, 650*time.Millisecond)
 
-			qualCandidates := []string{quality}
-			switch strings.ToLower(quality) {
-			case "360p":
-				qualCandidates = append(qualCandidates, "360p", "ukuran asli", "original size", "720p")
-			case "720p":
-				qualCandidates = append(qualCandidates, "720p", "ukuran asli", "original size")
-			case "1080p":
-				qualCandidates = append(qualCandidates, "1080p", "resolusi ditingkatkan", "upscaled")
-			case "4k":
-				qualCandidates = append(qualCandidates, "4k", "2160p")
-			}
-			qualJSON, _ := json.Marshal(qualCandidates)
-
+			qualLow := strings.ToLower(quality)
 			var qualPos struct {
 				Found bool    `json:"found"`
 				Label string  `json:"label"`
@@ -2036,8 +2561,18 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				Y     float64 `json:"y"`
 			}
 			findQualJS := fmt.Sprintf(`(() => {
-				const cands = %s.map(s => s.toLowerCase());
+				const targetQ = %q;
+				const wantUpscale = %v;
 				const isComposerPill = (t) => t.includes('dtk') || t.includes('crop_') || t.includes('spark') || t.includes('video ·') || t.includes('x1') || t.includes('x2');
+				const isValidQualItem = (t) =>
+					t && t.length <= 90 && !t.includes('gif') && !t.includes('270p') &&
+					!t.includes('upgrade') && !t.includes('langganan') && !t.includes('favorit') &&
+					t !== 'download' && t !== 'unduh' && !isComposerPill(t);
+				const isUpscaleText = (t) =>
+					t.includes('resolusi ditingkatkan') || t.includes('upscaled') || t.includes('enhanced') ||
+					t.includes('1 kredit') || t.includes('1 credit') || t.includes('kredit') || t.includes('credit');
+				const isOrigText = (t) => t.includes('ukuran asli') || t.includes('original size');
+
 				// Search ONLY inside popup menu/overlay items (and strictly above the bottom composer bar!)
 				const menuScopes = Array.from(document.querySelectorAll('[role="menu"], [data-radix-menu-content], [data-radix-popper-content-wrapper], .cdk-overlay-pane'));
 				const rawItems = menuScopes.length > 0
@@ -2045,30 +2580,57 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					: Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], li'));
 				const items = rawItems.filter(el => {
 					const r = el.getBoundingClientRect();
-					return r.width > 50 && r.height > 20 && r.height < 110 && r.bottom < window.innerHeight - 95 && el.children.length <= 5;
+					return r.width > 50 && r.height > 20 && r.height < 120 && r.bottom < window.innerHeight - 60 && el.children.length <= 6;
 				});
-				// Priority 1: exact "720p" + "ukuran asli" / "original"
-				for (const el of items) {
-					const t = (el.innerText || '').trim().toLowerCase();
-					if (!t || t.length > 70 || t.includes('gif') || t.includes('upgrade') || isComposerPill(t)) continue;
-					if (t.includes('ukuran asli') || t.includes('original size')) {
-						const r = el.getBoundingClientRect();
-						return { found: true, label: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-					}
-				}
-				// Priority 2: match chosen quality candidate (720p / 1080p / 4k)
-				for (const c of cands) {
+				// Sort smallest bounding-box area first so we click the tightest submenu item row
+				items.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+
+				const pack = (el) => {
+					const r = el.getBoundingClientRect();
+					return { found: true, label: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 55), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+				};
+
+				if (wantUpscale) {
+					// Priority 1 (SS 2): targetQ (720p) + "Resolusi ditingkatkan · 1 kredit" / "Upscaled"
 					for (const el of items) {
-						const t = (el.innerText || '').trim().toLowerCase();
-						if (!t || t.length > 70 || t.includes('gif') || t.includes('upgrade') || isComposerPill(t)) continue;
-						if (t.includes(c)) {
-							const r = el.getBoundingClientRect();
-							return { found: true, label: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-						}
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (t.includes(targetQ) && isUpscaleText(t)) return pack(el);
+					}
+					// Priority 2: targetQ (720p) even if label changed or already upscaled
+					for (const el of items) {
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (t.includes(targetQ)) return pack(el);
+					}
+					// Priority 3: fallback to original size ONLY if targetQ is absent
+					for (const el of items) {
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (isOrigText(t)) return pack(el);
+					}
+				} else {
+					// Priority 1: targetQ + "Ukuran asli" / "Original size"
+					for (const el of items) {
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (t.includes(targetQ) && isOrigText(t)) return pack(el);
+					}
+					// Priority 2: targetQ
+					for (const el of items) {
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (t.includes(targetQ)) return pack(el);
+					}
+					// Priority 3: "Ukuran asli" / "Original size"
+					for (const el of items) {
+						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						if (!isValidQualItem(t)) continue;
+						if (isOrigText(t)) return pack(el);
 					}
 				}
 				return { found: false, label: '', x: 0, y: 0 };
-			})()`, string(qualJSON))
+			})()`, qualLow, wantUpscale)
 
 			_ = chromedp.Run(tabCtx, chromedp.Evaluate(findQualJS, &qualPos))
 			// If hover alone didn't open the submenu, click "Download" once then re-check!
@@ -2078,18 +2640,18 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(findQualJS, &qualPos))
 			}
 
-			// If chosen quality (e.g. 1080p/4K) was locked behind Upgrade, fall back to 720p Ukuran asli!
-			if !qualPos.Found && strings.ToLower(quality) != "720p" {
+			// If chosen quality (e.g. 1080p/4K) was locked behind Upgrade, fall back to 720p!
+			if !qualPos.Found && qualLow != "720p" {
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
 					const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], li')).filter(el => {
 						const r = el.getBoundingClientRect();
-						return r.width > 50 && r.height > 20 && r.height < 110 && r.bottom < window.innerHeight - 95;
+						return r.width > 50 && r.height > 20 && r.height < 110 && r.bottom < window.innerHeight - 60;
 					});
 					for (const el of items) {
 						const t = (el.innerText || '').trim().toLowerCase();
 						if (t.includes('720p') && !t.includes('upgrade') && !t.includes('dtk')) {
 							const r = el.getBoundingClientRect();
-							return { found: true, label: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+							return { found: true, label: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 55), x: r.left + r.width / 2, y: r.top + r.height / 2 };
 						}
 					}
 					return { found: false, label: '', x: 0, y: 0 };
@@ -2097,13 +2659,29 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 
 			if qualPos.Found {
-				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik kualitas download: "%s"`, qualPos.Label)})
+				lowQualLabel := strings.ToLower(qualPos.Label)
+				isUpscaleClick := wantUpscale ||
+					strings.Contains(lowQualLabel, "ditingkatkan") ||
+					strings.Contains(lowQualLabel, "upscal") ||
+					strings.Contains(lowQualLabel, "kredit") ||
+					strings.Contains(lowQualLabel, "credit")
+
+				dlTimeout := 25 * time.Second
+				if isUpscaleClick {
+					dlTimeout = 120 * time.Second
+					onProgress(96, fmt.Sprintf("Upscale ke %s (+1 kredit) & mengunduh...", quality))
+					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik kualitas download upscale: "%s" (menunggu Flow upscale & unduh hingga 120 detik...)`, qualPos.Label)})
+				} else {
+					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik kualitas download: "%s"`, qualPos.Label)})
+				}
 				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(qualPos.X, qualPos.Y))
 
-				// Wait up to 15s for CDP download in stageDir to finish
-				dlDeadline := time.Now().Add(15 * time.Second)
+				dlStart := time.Now()
+				dlDeadline := dlStart.Add(dlTimeout)
+				lastDlLogAt := dlStart
+				loggedCrDownload := false
 				for time.Now().Before(dlDeadline) {
-					if err := sleepCtx(ctx, 600*time.Millisecond); err != nil {
+					if err := sleepCtx(ctx, 750*time.Millisecond); err != nil {
 						return GenerationResult{}, err
 					}
 					entries, _ := os.ReadDir(stageDir)
@@ -2116,6 +2694,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						name := e.Name()
 						if strings.HasSuffix(name, ".crdownload") || strings.HasSuffix(name, ".tmp") {
 							hasInProgress = true
+							if !loggedCrDownload {
+								loggedCrDownload = true
+								onProgress(98, fmt.Sprintf("Mengunduh file %s...", quality))
+								fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[DOWNLOAD] File %s mulai terunduh dari Google Flow...", quality)})
+							}
 							continue
 						}
 						if strings.HasSuffix(strings.ToLower(name), ".mp4") || strings.HasSuffix(strings.ToLower(name), ".webm") {
@@ -2123,6 +2706,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						}
 					}
 					if readyFile != "" && !hasInProgress {
+						// Preserve Google Flow's native product filename (e.g. "Owala_water_bottle_advertisement_f9dbf7df.mp4")
+						// prefixed strictly by the card's batch sequence ("01. ", "02. ", ...)!
+						fileName, localPath, releaseName = ReserveOutputFilenameWithNative(settings.DownloadDir, card, filepath.Base(readyFile))
 						if err := copyFile(readyFile, localPath); err == nil {
 							_ = os.RemoveAll(stageDir)
 							downloadedViaFlowUI = true
@@ -2130,6 +2716,28 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 							break
 						}
 					}
+					if isUpscaleClick && time.Since(lastDlLogAt) >= 12*time.Second {
+						lastDlLogAt = time.Now()
+						sec := int(time.Since(dlStart).Seconds())
+						onProgress(97, fmt.Sprintf("Menunggu upscale %s & download... (%ds)", quality, sec))
+						fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Menunggu proses upscale %s selesai & otomatis terunduh... (%ds)", quality, sec)})
+						// Fail fast if Flow displays an insufficient credits / upscale error toast
+						var upscaleErr string
+						_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+							const txt = (document.body ? document.body.innerText : '').toLowerCase();
+							for (const p of ['kredit tidak cukup', 'insufficient credit', 'not enough credit', 'out of credit', 'gagal meningkatkan', 'upscale failed']) {
+								if (txt.includes(p)) return p;
+							}
+							return '';
+						})()`, &upscaleErr))
+						if upscaleErr != "" {
+							fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf("[FLOW] Upscale %s gagal (%s) — lanjut fallback download ukuran asli.", quality, upscaleErr)})
+							break
+						}
+					}
+				}
+				if !downloadedViaFlowUI && isUpscaleClick {
+					fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf("[DOWNLOAD] Upscale %s belum selesai dalam %d detik — mencoba fallback stream video langsung.", quality, int(dlTimeout.Seconds()))})
 				}
 			}
 		}
@@ -2140,6 +2748,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	// Method B: Direct MP4 download fallback — if <video> isn't mounted yet, click the finished video card once
 	// so Flow opens its player & mounts <video src="https://...">, then download cleanly via Go HTTP (ZERO CORS)!
 	if !downloadedViaFlowUI {
+		if fileName == "" {
+			fileName, localPath, releaseName = ReserveOutputFilenameWithNative(settings.DownloadDir, card, "")
+		}
 		if foundVideoSrc == "" && vidCardPos.Found {
 			fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] Membuka player video untuk mengambil link MP4 asli..."})
 			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(vidCardPos.X, vidCardPos.Y))
@@ -2238,5 +2849,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 	}
 
-	return GenerationResult{FileName: fileName, LocalPath: localPath, IsDemo: false}, nil
+	return GenerationResult{
+		FileName:              fileName,
+		LocalPath:             localPath,
+		IsDemo:                false,
+		ActualCreditsCost:     effectiveCreditsCost,
+		UsedFallbackNative720: usedFallbackNative720,
+	}, nil
 }

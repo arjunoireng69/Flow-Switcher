@@ -4,148 +4,380 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Flow Studio</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- ==================== VIEW 1: HOME (AKUN GOOGLE FLOW) ==================== -->
-  <div id="viewHome" class="page">
-    <header class="home-header">
-      <div>
-        <h1 class="app-title">Flow Studio</h1>
-        <p class="app-subtitle">Daftar akun Google Flow. Login sekali, browser otomatis tertutup &amp; siap generate.</p>
-      </div>
-      <div class="header-actions">
-        <div class="segmented" title="Live: Google Flow asli. Demo: simulasi tanpa kredit.">
-          <button class="seg-btn" data-mode="live">Live</button>
-          <button class="seg-btn" data-mode="demo">Demo</button>
-        </div>
-        <button class="btn btn-ghost" id="btnSyncAll" title="Baca kredit & tanggal reset semua akun di background">Sync Semua</button>
-        <button class="btn btn-ghost btn-with-icon" id="btnHomeOpenFolder" title="Buka folder video yang tersimpan">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          <span>Folder Video</span>
-        </button>
-        <button class="btn btn-ghost" id="btnHomeSettings">Settings</button>
-        <button class="btn btn-primary" id="btnAddAccount">+ Tambah Akun</button>
-      </div>
-    </header>
-
-    <section class="home-grid" id="homeAccountsGrid"></section>
-  </div>
-
-  <!-- ==================== VIEW 2: STUDIO (PROMPT + RENDER + 5 KARTU) ==================== -->
-  <div id="viewStudio" class="page hidden">
-    <header class="studio-header">
-      <div class="studio-header-left">
-        <button class="btn btn-ghost" id="btnBackHome">← Akun</button>
-        <div class="active-account-chip" id="activeAccountChip">
-          <span class="acc-dot" id="studioAccDot"></span>
-          <span class="acc-title" id="studioAccName">Akun Flow</span>
-          <span class="acc-credits" id="studioAccCredits">0 kredit</span>
-        </div>
-        <button class="btn btn-ghost btn-sm" id="btnStudioLogin" title="Login ulang / refresh sesi Flow">Re-Login</button>
-        <button class="btn btn-ghost btn-sm" id="btnStudioSync" title="Cek kredit terbaru di background">Sync</button>
+  <div class="app-shell">
+    <!-- TOP NAVIGATION BAR (SIMPLE, NEVER OVERFLOWS) -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-name">Flow Studio</span>
+        <nav class="main-nav" aria-label="Menu Utama">
+          <button type="button" class="nav-btn active" data-nav="home">Home</button>
+          <button type="button" class="nav-btn" data-nav="dashboard">Dashboard</button>
+          <button type="button" class="nav-btn" data-nav="accounts">
+            <span>Akun</span>
+            <span class="nav-count" id="navAccCount">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="studio">
+            <span>Studio</span>
+            <span class="nav-live hidden" id="navStudioLive"></span>
+          </button>
+        </nav>
       </div>
 
-      <div class="header-actions">
-        <div class="segmented">
-          <button class="seg-btn" data-mode="live">Live</button>
-          <button class="seg-btn" data-mode="demo">Demo</button>
+      <div class="topbar-right">
+        <div class="seg" role="group" aria-label="Mode Eksekusi">
+          <button type="button" class="seg-btn active" data-mode="live">Live</button>
+          <button type="button" class="seg-btn" data-mode="demo">Demo</button>
         </div>
-        <label class="toggle-pill" id="pillShowBrowser" title="Tampilkan jendela Chrome Google Flow saat generate">
-          <input type="checkbox" id="toggleShowBrowser" />
-          <span class="pill-dot"></span>
-          <span id="showBrowserText">Browser: Tampil</span>
-        </label>
-        <label class="toggle-pill" id="pillAutoDownload">
-          <input type="checkbox" id="toggleAutoDownload" />
-          <span class="pill-dot"></span>
-          <span id="autoDownloadText">Auto Download</span>
-        </label>
-        <button class="btn btn-ghost btn-sm btn-with-icon" id="btnOpenFolder" title="Buka folder video yang tersimpan">
+        <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnOpenFolder" title="Buka folder video yang tersimpan">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          <span>Folder Video</span>
+          <span>Folder</span>
         </button>
-        <button class="btn btn-ghost btn-sm" id="btnStudioSettings">Settings</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnSettings">Settings</button>
       </div>
     </header>
 
-    <!-- SETUP PROMPT & PENGATURAN RENDER (JADI SATU) -->
-    <section class="setup-panel">
-      <div class="setup-prompt-col">
-        <div class="field-head">
-          <div class="prompt-head-left">
-            <label for="masterPrompt">Prompt Generate Video</label>
-            <span class="prompt-status-pill" id="promptStatusBadge">Tersimpan</span>
+    <!-- VIEW 1: HOME (DEDICATED CLEAN WELCOME SCREEN BEFORE AKUN & STUDIO) -->
+    <main class="page-view" id="viewHome">
+      <div class="welcome-container">
+        <div class="welcome-hero">
+          <h1 class="welcome-title">Flow Studio Multi Akun</h1>
+          <p class="welcome-desc">
+            Dashboard desktop untuk mengelola seluruh akun Google Flow dalam satu workspace — dilengkapi auto-switch kredit, deteksi akun Pro (hemat 11 kredit), render paralel hingga 5 kartu sekaligus, Gemini AI prompt otomatis, dan pengunduhan terurut sesuai nama produk.
+          </p>
+
+          <div class="welcome-live-strip" id="welcomeLiveStrip">
+            <span id="welcomeAccSummary">0/0 akun aktif · 0 kredit tersedia</span>
           </div>
-          <div class="prompt-toolbar">
-            <button type="button" class="btn btn-ghost btn-xs btn-with-icon" id="btnPromptWrite" title="Tulis prompt baru dari awal">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-              <span>Tulis</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-xs btn-with-icon" id="btnPromptEdit" title="Edit prompt yang tersimpan">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-              <span>Edit</span>
-            </button>
-            <button type="button" class="btn btn-primary btn-xs btn-with-icon" id="btnPromptSave" title="Simpan prompt dan terapkan ke semua 5 kartu">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-              <span>Simpan</span>
-            </button>
+
+          <div class="welcome-actions">
+            <button type="button" class="btn btn-primary welcome-cta" id="btnWelcomeDashboard">Masuk Dashboard</button>
+            <button type="button" class="btn btn-ghost welcome-cta" id="btnWelcomeStudio">Langsung ke Studio Render</button>
+            <button type="button" class="btn btn-ghost welcome-cta" id="btnWelcomeAccounts">Kelola Akun Flow</button>
           </div>
         </div>
-        <textarea
-          id="masterPrompt"
-          rows="3"
-          placeholder="Klik 'Tulis' lalu ketik/paste prompt video di sini, lalu klik 'Simpan' — otomatis ditarik ke semua 5 kartu di bawah..."
-        ></textarea>
-      </div>
 
-      <div class="setup-render-col">
-        <div class="field-head">
-          <label>Pengaturan Render (Google Flow)</label>
-          <span class="credit-badge" id="renderSummaryBadge">30 kredit / video</span>
-        </div>
-        <div class="render-simple">
-          <div class="r-field">
-            <span>Model Video</span>
-            <select id="selModel"></select>
+        <div class="welcome-pillars">
+          <div class="pillar-item">
+            <div class="pillar-title">Multi-Akun &amp; Auto-Switch</div>
+            <div class="pillar-desc">Kelola puluhan akun Flow terurut A–Z, sync kredit real-time, deteksi Pro/Non-Pro, dan pindah akun otomatis saat kredit habis.</div>
           </div>
-          <div class="spec-chips" id="renderSpecChips">
-            <span class="spec-chip" id="specRatio">Portrait (9:16)</span>
-            <span class="spec-chip" id="specDuration">10 detik</span>
-            <span class="spec-chip" id="specResolution">720p</span>
-            <span class="spec-chip" id="specOutput">Output x1</span>
+          <div class="pillar-item">
+            <div class="pillar-title">5 Kartu Paralel</div>
+            <div class="pillar-desc">Render hingga 5 video sekaligus antar akun berbeda dengan mode Otomatis atau Manual per akun, plus lanjut otomatis jika ada kartu gagal.</div>
+          </div>
+          <div class="pillar-item">
+            <div class="pillar-title">Hemat 11 Kredit &amp; Auto-Urut</div>
+            <div class="pillar-desc">Render 360p (10 cr) lalu tingkatkan ke 720p (+1 cr) di akun Pro, dengan penamaan produk otomatis dan urutan folder 01, 02, 03 rapi.</div>
           </div>
         </div>
-      </div>
-    </section>
 
-    <!-- ACTION BAR -->
-    <section class="action-bar">
-      <div class="action-hint">
-        <span>Paste gambar <kbd>Ctrl</kbd>+<kbd>V</kbd></span>
-        <span class="sep">•</span>
-        <span>Auto-download langsung ke folder video</span>
-        <span class="sep">•</span>
-        <span id="batchInfo">0 kartu siap • 0 kredit</span>
+        <div class="welcome-donate">
+          <div class="donate-left">
+            <div class="donate-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8h1a4 4 0 0 1 0 8h-1"/>
+                <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/>
+                <line x1="6" y1="1" x2="6" y2="4"/>
+                <line x1="10" y1="1" x2="10" y2="4"/>
+                <line x1="14" y1="1" x2="14" y2="4"/>
+              </svg>
+            </div>
+            <div class="donate-copy">
+              <div class="donate-title">Donasi untuk Ngopi</div>
+              <div class="donate-desc">Apabila tools ini bermanfaat buat kamu, dukung pengembangan Flow Studio dengan traktir ngopi.</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-donate btn-sm btn-with-icon" id="btnOpenDonate">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+            </svg>
+            <span>Traktir Ngopi</span>
+          </button>
+        </div>
       </div>
-      <div class="header-actions">
-        <button class="btn btn-ghost hidden" id="btnDownloadAll">Download All</button>
-        <button class="btn btn-danger hidden" id="btnStopQueue">Stop</button>
-        <button class="btn btn-primary" id="btnGenerateAll">Generate All</button>
-      </div>
-    </section>
+    </main>
 
-    <!-- 5 KARTU MINIMALIS -->
-    <section class="cards-grid" id="cardsGrid"></section>
+    <!-- VIEW 2: DASHBOARD (2-CARD HUB: AKUN FLOW + STUDIO RENDER) -->
+    <main class="page-view hidden" id="viewDashboard">
+      <div class="home-container">
+        <div class="home-grid">
+          <!-- LEFT HOME CARD: ALL FLOW ACCOUNTS -->
+          <section class="hub-card">
+            <div class="hub-head">
+              <div>
+                <h2 class="hub-title">Akun Google Flow</h2>
+                <p class="hub-sub">Kelola akun login, sisa kredit, dan tanggal reset</p>
+              </div>
+              <div class="hub-head-actions">
+                <button type="button" class="btn btn-ghost btn-xs" id="btnHomeSyncAll">Sync</button>
+                <button type="button" class="btn btn-primary btn-xs" id="btnHomeAddAcc">+ Akun</button>
+              </div>
+            </div>
+
+            <div class="hub-metrics">
+              <div class="metric-box">
+                <span class="metric-val" id="homeAccActive">0/0</span>
+                <span class="metric-lbl">Akun aktif</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-val" id="homeAccCredits">0</span>
+                <span class="metric-lbl">Total kredit</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-val" id="homeAccReadyVideos">0</span>
+                <span class="metric-lbl">Est. video siap</span>
+              </div>
+            </div>
+
+            <div class="home-acc-preview" id="homeAccountsPreview"></div>
+
+            <div class="hub-footer">
+              <button type="button" class="btn btn-ghost btn-full" id="btnGoAllAccounts">
+                Kelola Semua Akun
+              </button>
+            </div>
+          </section>
+
+          <!-- RIGHT HOME CARD: STUDIO RENDER (PROMPT + FLOW DEFAULTS + 2 RENDER MODES) -->
+          <section class="hub-card">
+            <div class="hub-head">
+              <div>
+                <h2 class="hub-title">Studio Render</h2>
+                <p class="hub-sub">Pengaturan prompt, default Flow, dan 5 kartu render</p>
+              </div>
+              <span class="credit-pill" id="homeCreditPill">11 cr / video (10+1)</span>
+            </div>
+
+            <!-- Compact Summary of Prompt & Flow Defaults -->
+            <div class="home-summary-stack">
+              <div class="summary-block">
+                <div class="summary-block-head">
+                  <span class="summary-k">Prompt Video</span>
+                  <div class="summary-head-right">
+                    <span class="mini-tag" id="homePromptModeTag">Manual</span>
+                    <button type="button" class="link-btn" id="btnHomeEditPrompt">Atur</button>
+                  </div>
+                </div>
+                <p class="summary-text" id="homePromptPreview">Belum ada prompt. Klik Atur untuk mengisi prompt atau mengaktifkan Gemini AI.</p>
+              </div>
+
+              <div class="summary-block">
+                <div class="summary-block-head">
+                  <span class="summary-k">Default Google Flow</span>
+                  <button type="button" class="link-btn" id="btnHomeEditFlow">Ubah</button>
+                </div>
+                <div class="summary-model" id="homeModelName">Omni 1.2 Flash — Hemat (360p → 720p Upscale)</div>
+                <div class="spec-row" id="homeSpecRow">
+                  <span class="spec-chip spec-fixed">Video</span>
+                  <span class="spec-chip spec-fixed" id="homeSpecSource">Bahan</span>
+                  <span class="spec-chip" id="homeSpecRatio">9:16</span>
+                  <span class="spec-chip" id="homeSpecRender">Render 360p (10 cr)</span>
+                  <span class="spec-chip" id="homeSpecDur">10 Dtk</span>
+                  <span class="spec-chip" id="homeSpecOut">x1</span>
+                </div>
+                <div class="dl-spec-row upscale" id="homeSpecDlRow">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  <span id="homeSpecDlText">Download: 720p Resolusi ditingkatkan (+1 kredit)</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2 Render Card Modes right from Home -->
+            <div class="mode-entry-grid">
+              <button type="button" class="mode-entry-card primary" id="btnEnterAutoMode">
+                <div class="mode-entry-head">
+                  <span class="mode-entry-title">Render Otomatis</span>
+                  <span class="mode-entry-badge">5 Kartu · Paralel</span>
+                </div>
+                <span class="mode-entry-desc">Upload 1–5 gambar sekaligus, otomatis switch akun mengikuti kredit Flow.</span>
+              </button>
+
+              <button type="button" class="mode-entry-card" id="btnEnterManualMode">
+                <div class="mode-entry-head">
+                  <span class="mode-entry-title">Render Manual</span>
+                  <span class="mode-entry-badge">5 Kartu · Per Akun</span>
+                </div>
+                <span class="mode-entry-desc">Upload gambar satu per satu dan pilih akun Flow spesifik di tiap kartu.</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- VIEW 2: AKUN FLOW (DEDICATED CLEAN MANAGER FOR 16+ ACCOUNTS) -->
+    <main class="page-view hidden" id="viewAccounts">
+      <div class="page-container">
+        <div class="page-bar">
+          <div class="page-bar-left">
+            <h1 class="page-title">Semua Akun Flow</h1>
+            <span class="page-meta" id="accPageMeta">0/0 aktif · 0 kredit</span>
+          </div>
+          <div class="page-bar-right">
+            <input type="text" id="accSearchInput" class="search-input" placeholder="Cari email akun..." />
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSyncAll">Sync Semua</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddAccount">+ Tambah Akun</button>
+          </div>
+        </div>
+        <div class="accounts-grid" id="accountsGrid"></div>
+      </div>
+    </main>
+
+    <!-- VIEW 3: STUDIO RENDER (WITH 3 CLEAN SUB-TABS) -->
+    <main class="page-view hidden" id="viewStudio">
+      <!-- SUB-NAV BAR -->
+      <div class="subnav-bar">
+        <div class="subnav-tabs" role="tablist" aria-label="Sub-menu Studio">
+          <button type="button" class="subtab-btn active" data-subtab="auto">Otomatis · Auto-Switch</button>
+          <button type="button" class="subtab-btn" data-subtab="manual">Manual · Per Akun</button>
+          <button type="button" class="subtab-btn" data-subtab="setup">Prompt &amp; Default Flow</button>
+        </div>
+        <div class="subnav-right">
+          <button type="button" class="preset-shortcut" id="btnSubnavPreset" title="Klik untuk ubah Prompt atau Default Flow">
+            <span id="subnavPresetText">Omni 1.2 · 11 cr</span>
+          </button>
+          <label class="toggle-chip" id="pillShowBrowser" title="Tampilkan Chrome saat render atau jalankan di background">
+            <input type="checkbox" id="toggleShowBrowser" checked />
+            <span class="toggle-dot"></span>
+            <span id="showBrowserText">Browser: Tampil</span>
+          </label>
+          <label class="toggle-chip" id="pillAutoDownload" title="Otomatis simpan video ke folder download">
+            <input type="checkbox" id="toggleAutoDownload" checked />
+            <span class="toggle-dot"></span>
+            <span id="autoDownloadText">Auto Unduh</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 1 & 2: 5 RENDER CARDS (FULL-HEIGHT, UNCLIPPED) -->
+      <section class="studio-pane" id="paneCards">
+        <div class="action-strip">
+          <div class="action-strip-left">
+            <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnBulkUpload" title="Pilih 1 sampai 5 gambar sekaligus">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span>Upload 1–5 Gambar</span>
+            </button>
+
+            <button type="button" class="btn btn-ghost btn-sm btn-icon-danger" id="btnClearAllImages" title="Hapus semua gambar di 5 kartu (reset untuk batch baru)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+            </button>
+
+            <div class="parallel-group" title="Jumlah kartu yang dirender bersamaan antar akun berbeda (1 akun = 1 worker Chrome)">
+              <span class="control-label">Paralel</span>
+              <div class="seg seg-compact" role="group" aria-label="Batas Render Paralel">
+                <button type="button" class="seg-btn" data-parallel="1">1x</button>
+                <button type="button" class="seg-btn active" data-parallel="2">2x</button>
+                <button type="button" class="seg-btn" data-parallel="3">3x</button>
+                <button type="button" class="seg-btn" data-parallel="5">5x</button>
+              </div>
+            </div>
+
+            <span class="strip-hint" id="stripModeHint">Auto-Switch mengikuti kredit · Paste Ctrl+V atau drop gambar</span>
+          </div>
+
+          <div class="action-strip-right">
+            <span class="batch-meta" id="batchInfo">0 siap · 0 cr</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnAutoPromptAll" title="Buat prompt otomatis via Gemini AI untuk kartu yang berisi gambar">Auto Prompt AI</button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btnDownloadAll">Download All</button>
+            <button type="button" class="btn btn-danger btn-sm hidden" id="btnStopQueue">Stop</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnGenerateAll">Generate All</button>
+          </div>
+        </div>
+
+        <div class="cards-grid" id="cardsGrid"></div>
+      </section>
+
+      <!-- SUB-TAB 3: PROMPT & DEFAULT FLOW SETTINGS (DEDICATED CLEAN 2-COL) -->
+      <section class="studio-pane hidden" id="paneSetup">
+        <div class="setup-two-col">
+          <!-- PROMPT VIDEO -->
+          <div class="panel prompt-panel">
+            <div class="panel-head">
+              <div class="panel-head-left">
+                <label for="masterPrompt" class="panel-label">Prompt Video</label>
+                <div class="seg seg-xs" role="group" aria-label="Sumber Prompt">
+                  <button type="button" class="seg-btn active" data-prompt-mode="manual">Manual</button>
+                  <button type="button" class="seg-btn" data-prompt-mode="gemini">Auto AI</button>
+                </div>
+                <span class="state-tag" id="promptStatusBadge">Tersimpan</span>
+              </div>
+              <div class="prompt-toolbar">
+                <button type="button" class="btn btn-ghost btn-xs" id="btnPromptWrite">Tulis</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnPromptEdit">Edit</button>
+                <button type="button" class="btn btn-primary btn-xs" id="btnPromptSave">Simpan</button>
+              </div>
+            </div>
+
+            <div class="gemini-status-row hidden" id="geminiStatusRow">
+              <span id="geminiSummaryText">Gemini belum dikonfigurasi</span>
+              <button type="button" class="link-btn" id="btnOpenGeminiSettings">Atur API Key</button>
+            </div>
+
+            <textarea
+              id="masterPrompt"
+              rows="8"
+              placeholder="Klik Tulis untuk mengetik atau paste prompt video, lalu Simpan agar otomatis masuk ke semua 5 kartu..."
+            ></textarea>
+          </div>
+
+          <!-- PENGATURAN DEFAULT FLOW -->
+          <div class="panel render-panel">
+            <div class="panel-head">
+              <span class="panel-label">Pengaturan Default Google Flow</span>
+              <span class="credit-pill" id="renderSummaryBadge">11 kredit / video (10+1)</span>
+            </div>
+
+            <div class="render-body">
+              <div class="field-inline">
+                <label for="selModel">Model &amp; Workflow Flow</label>
+                <select id="selModel"></select>
+              </div>
+
+              <div class="field-inline">
+                <label>Orientasi Video (Default: Portrait 9:16)</label>
+                <div class="seg" role="group" aria-label="Orientasi Video">
+                  <button type="button" class="seg-btn active" data-aspect-ratio="9:16">Portrait (9:16)</button>
+                  <button type="button" class="seg-btn" data-aspect-ratio="16:9">Landscape (16:9)</button>
+                </div>
+              </div>
+
+              <div class="setup-sublabel">Setelan Pasti di Panel Flow</div>
+              <div class="spec-row" id="renderSpecChips">
+                <span class="spec-chip spec-fixed" id="specMediaType">Video</span>
+                <span class="spec-chip spec-fixed" id="specSourceMode">Bahan</span>
+                <span class="spec-chip" id="specRatio">Portrait 9:16</span>
+                <span class="spec-chip" id="specRenderRes">Render 360p (10 cr)</span>
+                <span class="spec-chip" id="specDuration">10 Dtk</span>
+                <span class="spec-chip" id="specOutput">x1</span>
+              </div>
+
+              <div class="setup-sublabel">Workflow Download Otomatis</div>
+              <div class="dl-spec-row upscale" id="specDownloadWorkflow">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span id="specDownloadText">Download: 720p Resolusi ditingkatkan (+1 kredit)</span>
+              </div>
+
+              <div class="setup-actions-foot">
+                <button type="button" class="btn btn-primary btn-sm" id="btnBackToCards">Lanjut ke 5 Kartu Render</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <!-- LIVE MINI TERMINAL (HOME + GENERATE VIDEO REALTIME) -->
+  <!-- COLLAPSIBLE LIVE TERMINAL (OPEN BY DEFAULT FOR CLEAR LIVE REPORTING) -->
   <section class="live-terminal" id="liveTerminal">
     <div class="term-header" id="termHeader">
       <div class="term-title">
         <span class="term-dot" id="termDot"></span>
-        <span>LIVE TERMINAL</span>
+        <span>Live Terminal</span>
         <span class="term-badge" id="termBadge">Standby</span>
+        <span class="term-latest" id="termLatestPreview">Flow Studio siap.</span>
       </div>
       <div class="term-controls">
         <button type="button" class="term-btn" id="btnTermClear">Clear</button>
@@ -160,21 +392,29 @@
     <div class="modal">
       <div class="modal-header">
         <h2 id="accountModalTitle">Tambah Akun Google Flow</h2>
-        <button class="close-btn" data-close="accountModal">×</button>
+        <button type="button" class="close-btn" data-close="accountModal" aria-label="Tutup">×</button>
       </div>
       <form id="accountForm" class="modal-body">
         <input type="hidden" id="accEditId" />
         <div class="field">
-          <label>Email / Nama Akun</label>
+          <label for="accName">Email / Nama Akun</label>
           <input type="text" id="accName" placeholder="Otomatis sync dengan email setelah login Flow" required />
         </div>
         <div class="field">
-          <label>Sisa Kredit (kosongkan = otomatis baca dari Flow)</label>
+          <label for="accCredits">Sisa Kredit (kosongkan = otomatis baca dari Flow)</label>
           <input type="number" id="accCredits" min="0" placeholder="Otomatis dari Flow" />
         </div>
         <div class="field">
-          <label>Info Reset Kredit (opsional — otomatis terbaca saat Sync)</label>
+          <label for="accResetInfo">Info Reset Kredit (opsional)</label>
           <input type="text" id="accResetInfo" placeholder="Contoh: Direset pada 1 Jan" />
+        </div>
+        <div class="field">
+          <label for="accPlanTier">Tipe Akun Flow (otomatis terdeteksi saat Sync / Render)</label>
+          <select id="accPlanTier">
+            <option value="">Auto-Deteksi</option>
+            <option value="pro">Pro — Hemat 11 cr (360p → 720p Upscale)</option>
+            <option value="free">Non-Pro — Omni 1.2 Native 720p (30 cr)</option>
+          </select>
         </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close="accountModal">Batal</button>
@@ -189,11 +429,11 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h2>Settings</h2>
-        <button class="close-btn" data-close="settingsModal">×</button>
+        <button type="button" class="close-btn" data-close="settingsModal" aria-label="Tutup">×</button>
       </div>
       <div class="modal-body">
         <div class="field">
-          <label>Folder Download Video</label>
+          <label for="setDownloadDir">Folder Download Video</label>
           <div class="row-gap">
             <input type="text" id="setDownloadDir" style="flex:1;" />
             <button type="button" class="btn btn-ghost" id="btnPickFolder">Pilih Folder</button>
@@ -201,28 +441,76 @@
         </div>
         <div class="row-gap">
           <label class="check-row">
-            <input type="checkbox" id="setHeadless" checked />
-            <span>Generate di background (browser tidak muncul ke layar)</span>
+            <input type="checkbox" id="setHeadless" />
+            <span>Generate di background (browser tidak tampil ke layar)</span>
           </label>
           <label class="check-row">
             <input type="checkbox" id="setAutoRotate" />
-            <span>Auto-pindah akun jika kredit habis</span>
+            <span>Auto-switch akun jika kredit habis</span>
           </label>
         </div>
         <div class="row-gap">
           <div class="field" style="flex:1;">
-            <label>Path Chrome/Edge (kosongkan = auto-detect)</label>
+            <label for="setChromePath">Path Chrome/Edge (kosongkan = auto-detect)</label>
             <input type="text" id="setChromePath" />
             <small class="subtle" id="detectedChromeHint"></small>
           </div>
-          <div class="field" style="width:140px;">
-            <label>Jeda Antar Kartu (d)</label>
+          <div class="field" style="width:150px;">
+            <label for="setDelaySec">Jeda Antre 1x (detik)</label>
             <input type="number" id="setDelaySec" min="0" max="60" value="2" />
           </div>
         </div>
+
+        <div class="settings-divider">Gemini AI — Auto Prompt dari Gambar</div>
         <div class="field">
-          <label>Selector Google Flow (<code>config/flow-selectors.json</code>)</label>
-          <textarea id="setFlowConfig" rows="9" class="code-box"></textarea>
+          <label for="setGeminiKey">Gemini API Key (disimpan lokal, tidak ikut git)</label>
+          <div class="row-gap">
+            <input type="password" id="setGeminiKey" style="flex:1;" placeholder="AIza..." autocomplete="off" />
+            <button type="button" class="btn btn-ghost btn-sm" id="btnToggleGeminiKey">Lihat</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnTestGeminiKey">Tes Key</button>
+          </div>
+          <small class="subtle" id="geminiTestHint"></small>
+        </div>
+        <div class="settings-grid-3">
+          <div class="field">
+            <label for="setGeminiModel">Model Gemini</label>
+            <select id="setGeminiModel">
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Disarankan)</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+              <option value="gemini-3-flash">gemini-3-flash</option>
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setGeminiLang">Bahasa Prompt</label>
+            <select id="setGeminiLang">
+              <option value="en">English (Flow Optimal)</option>
+              <option value="id">Bahasa Indonesia</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setGeminiStyle">Gaya Video</label>
+            <select id="setGeminiStyle">
+              <option value="ugc">UGC Affiliate / TikTok</option>
+              <option value="cinematic">Cinematic Commercial</option>
+              <option value="minimalist">Minimalist Studio</option>
+              <option value="custom">Custom Instruksi</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="setGeminiAutoUpload" checked />
+          <span>Otomatis buat prompt Gemini saat upload gambar (ketika mode Auto AI aktif)</span>
+        </label>
+        <div class="field">
+          <label for="setGeminiCustomPrompt">Instruksi Tambahan Gemini (opsional)</label>
+          <textarea id="setGeminiCustomPrompt" rows="2" placeholder="Contoh: Fokus gerakan tangan memegang produk, pencahayaan hangat pagi hari, tanpa teks layar."></textarea>
+        </div>
+
+        <div class="settings-divider">Google Flow Selectors</div>
+        <div class="field">
+          <label for="setFlowConfig">Selector Google Flow (<code>config/flow-selectors.json</code>)</label>
+          <textarea id="setFlowConfig" rows="6" class="code-box"></textarea>
         </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close="settingsModal">Tutup</button>
@@ -237,13 +525,13 @@
     <div class="modal modal-preview">
       <div class="modal-header">
         <h2 id="previewTitle">Preview Video</h2>
-        <button class="close-btn" data-close="previewModal">×</button>
+        <button type="button" class="close-btn" data-close="previewModal" aria-label="Tutup">×</button>
       </div>
       <div class="modal-body">
         <video id="previewVideoEl" class="preview-player" controls autoplay playsinline></video>
         <div class="preview-meta">
           <span id="previewFileName" class="subtle"></span>
-          <div class="header-actions">
+          <div class="row-gap">
             <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnPreviewFolder" title="Buka folder video yang tersimpan">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>Buka Folder</span>
@@ -255,20 +543,41 @@
     </div>
   </div>
 
-  <!-- MODAL: LOG HISTORY -->
-  <div class="modal-backdrop hidden" id="logModal">
-    <div class="modal modal-lg">
+  <!-- MODAL: DONASI NGOPI -->
+  <div class="modal-backdrop hidden" id="donateModal">
+    <div class="modal modal-donate">
       <div class="modal-header">
-        <h2>Riwayat Aktivitas</h2>
-        <button class="close-btn" data-close="logModal">×</button>
+        <div class="row-gap">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8h1a4 4 0 0 1 0 8h-1"/>
+            <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/>
+            <line x1="6" y1="1" x2="6" y2="4"/>
+            <line x1="10" y1="1" x2="10" y2="4"/>
+            <line x1="14" y1="1" x2="14" y2="4"/>
+          </svg>
+          <h2>Donasi untuk Ngopi</h2>
+        </div>
+        <button type="button" class="close-btn" data-close="donateModal" aria-label="Tutup">×</button>
       </div>
       <div class="modal-body">
-        <div class="log-list" id="logList"></div>
+        <p class="donate-modal-text">
+          Terima kasih sudah menggunakan <strong>Flow Studio Multi Akun</strong>. Apabila tools ini membantu mempercepat produksi video kamu, dukungan ngopi sangat berarti untuk update fitur berikutnya.
+        </p>
+        <div class="donate-modal-box" id="donateModalBox">
+          <div class="donate-modal-label">Tautan Donasi / QRIS</div>
+          <div class="donate-modal-hint" id="donateLinkHint">
+            Belum ada link Saweria, Trakteer, atau QRIS yang dipasang. Kamu bisa tambahkan link atau gambar QRIS di sini kapan saja.
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="donateModal">Tutup</button>
+          <button type="button" class="btn btn-donate hidden" id="btnDonateOpenUrl">Buka Halaman Donasi</button>
+        </div>
       </div>
     </div>
   </div>
 
-  <div class="toast-container" id="toastContainer"></div>
-  <script src="/app.js"></script>
+  <div class="toast-stack" id="toastStack"></div>
+  <script src="app.js"></script>
 </body>
 </html>

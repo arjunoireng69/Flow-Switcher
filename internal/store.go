@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,10 +19,16 @@ type ModelPreset struct {
 	ID                 string      `json:"id"`
 	Label              string      `json:"label"`
 	FlowTextMatch      []string    `json:"flowTextMatch"`
+	FlowSourceMode     string      `json:"flowSourceMode"` // Bahan | Frame
 	DefaultDuration    int         `json:"defaultDuration"`
-	DefaultCredits     int         `json:"defaultCredits"`
+	RenderCredits      int         `json:"renderCredits"`
+	DownloadCredits    int         `json:"downloadCredits"`
+	DefaultCredits     int         `json:"defaultCredits"` // Total estimated credits (RenderCredits + DownloadCredits)
 	DefaultAspectRatio string      `json:"defaultAspectRatio"`
-	DefaultResolution  string      `json:"defaultResolution"`
+	RenderResolution   string      `json:"renderResolution"`  // Resolution selected in Flow composer (e.g. 360p)
+	DefaultResolution  string      `json:"defaultResolution"` // Final download resolution (e.g. 720p)
+	DownloadUpscale    bool        `json:"downloadUpscale"`   // Click "720p Resolusi ditingkatkan · 1 kredit" on download
+	OutputCount        int         `json:"outputCount"`       // Output count in Flow composer (x1)
 	Durations          []int       `json:"durations"`
 	CreditsByDur       map[int]int `json:"creditsByDur"`
 }
@@ -31,6 +40,7 @@ type Account struct {
 	Credits         int    `json:"credits"`
 	CreditsSynced   bool   `json:"creditsSynced"`
 	CreditResetInfo string `json:"creditResetInfo"`
+	PlanTier        string `json:"planTier"` // "" (auto/unknown) | "pro" | "free"
 	Notes           string `json:"notes"`
 	Color           string `json:"color"`
 	DebugPort       int    `json:"debugPort"`
@@ -42,21 +52,36 @@ type Account struct {
 }
 
 type Settings struct {
-	Mode                   string `json:"mode"` // live | demo
-	HeadlessGenerate       bool   `json:"headlessGenerate"`
-	BrowserVisibleMigrated bool   `json:"browserVisibleMigrated"`
-	AutoDownload           bool   `json:"autoDownload"`
-	AutoRotateAccount    bool   `json:"autoRotateAccount"`
-	DownloadDir          string `json:"downloadDir"`
-	ChromePath           string `json:"chromePath"`
-	MasterPrompt         string `json:"masterPrompt"`
-	DefaultModel         string `json:"defaultModel"`
-	DefaultDuration      int    `json:"defaultDuration"`
-	DefaultCreditsCost   int    `json:"defaultCreditsCost"`
-	DefaultAspectRatio   string `json:"defaultAspectRatio"` // 9:16 | 16:9 | 1:1
-	DefaultResolution    string `json:"defaultResolution"`
-	DefaultNativeAudio   bool   `json:"defaultNativeAudio"`
-	DelayBetweenCardsSec int    `json:"delayBetweenCardsSec"`
+	Mode                    string `json:"mode"`        // live | demo
+	RenderMode              string `json:"renderMode"`  // auto | manual
+	MaxParallel             int    `json:"maxParallel"` // 1..5 concurrent multi-account workers
+	HeadlessGenerate        bool   `json:"headlessGenerate"`
+	BrowserVisibleMigrated  bool   `json:"browserVisibleMigrated"`
+	AutoDownload            bool   `json:"autoDownload"`
+	AutoRotateAccount       bool   `json:"autoRotateAccount"`
+	DownloadDir             string `json:"downloadDir"`
+	ChromePath              string `json:"chromePath"`
+	MasterPrompt            string `json:"masterPrompt"`
+	PromptMode              string `json:"promptMode"` // manual | gemini
+	GeminiAPIKey            string `json:"geminiApiKey"`
+	GeminiModel             string `json:"geminiModel"`
+	GeminiLanguage          string `json:"geminiLanguage"` // en | id
+	GeminiStyle             string `json:"geminiStyle"`    // ugc | cinematic | minimalist | custom
+	GeminiCustomPrompt      string `json:"geminiCustomPrompt"`
+	GeminiAutoOnUpload      bool   `json:"geminiAutoOnUpload"`
+	DefaultModel            string `json:"defaultModel"`
+	DefaultSourceMode       string `json:"defaultSourceMode"` // Bahan | Frame
+	DefaultDuration         int    `json:"defaultDuration"`
+	DefaultRenderCredits    int    `json:"defaultRenderCredits"`
+	DefaultDownloadCredits  int    `json:"defaultDownloadCredits"`
+	DefaultCreditsCost      int    `json:"defaultCreditsCost"`
+	DefaultAspectRatio      string `json:"defaultAspectRatio"` // 9:16 | 16:9 | 1:1
+	DefaultRenderResolution string `json:"defaultRenderResolution"`
+	DefaultResolution       string `json:"defaultResolution"`
+	DefaultDownloadUpscale  bool   `json:"defaultDownloadUpscale"`
+	DefaultOutputCount      int    `json:"defaultOutputCount"`
+	DefaultNativeAudio      bool   `json:"defaultNativeAudio"`
+	DelayBetweenCardsSec    int    `json:"delayBetweenCardsSec"`
 }
 
 type Card struct {
@@ -65,14 +90,20 @@ type Card struct {
 	ImagePath       string `json:"imagePath"`
 	ImageURL        string `json:"imageUrl"`
 	ImageName       string `json:"imageName"`
+	ProductName     string `json:"productName"`
+	OutputSeq       int    `json:"-"` // Assigned batch sequence number (01., 02., 03., ...)
 	PromptOverride  string `json:"promptOverride"`
-	Prompt          string `json:"prompt"` // Effective prompt used when generating
-	Model           string `json:"model"`
-	Duration        int    `json:"duration"`
-	CreditsCost     int    `json:"creditsCost"`
-	AspectRatio     string `json:"aspectRatio"`
-	Resolution      string `json:"resolution"`
-	NativeAudio     bool   `json:"nativeAudio"`
+	Prompt           string `json:"prompt"` // Effective prompt used when generating
+	Model            string `json:"model"`
+	SourceMode       string `json:"sourceMode"`
+	Duration         int    `json:"duration"`
+	CreditsCost      int    `json:"creditsCost"`
+	AspectRatio      string `json:"aspectRatio"`
+	RenderResolution string `json:"renderResolution"`
+	Resolution       string `json:"resolution"`
+	DownloadUpscale  bool   `json:"downloadUpscale"`
+	OutputCount      int    `json:"outputCount"`
+	NativeAudio      bool   `json:"nativeAudio"`
 	AccountID       string `json:"accountId"`
 	Status          string `json:"status"` // idle | queued | running | completed | error
 	Progress        int    `json:"progress"`
@@ -146,29 +177,77 @@ var AccountColors = []string{
 	"#6366f1", "#10b981", "#ec4899", "#f59e0b", "#06b6d4", "#8b5cf6", "#ef4444",
 }
 
-// ModelPresets mirrors Google Flow's 2 active video models & fixed specs:
-// 1) Omni 1.2 Flash (default): 10s, Portrait 9:16, 720p, Output x1, 30 credits
-// 2) Veo 3.1 - Lite: 8s, Portrait 9:16, 360p, Output x1, 10 credits
+// ModelPresets mirrors Google Flow's active video models & exact render/download workflows:
+// 1) Omni 1.2 Flash Hemat (default): Video • Bahan • 9:16 • Render 360p (10 cr) • 10 Dtk • x1 -> Download 720p Resolusi ditingkatkan (+1 cr) = 11 credits total!
+// 2) Omni 1.2 Flash Native 720p: Video • Bahan • 9:16 • Render 720p (30 cr) • 10 Dtk • x1 -> Download 720p Ukuran asli = 30 credits
+// 3) Veo 3.1 - Lite Hemat: Video • Bahan • 9:16 • Render 360p (10 cr) • 8 Dtk • x1 -> Download 720p Resolusi ditingkatkan (+1 cr) = 11 credits
+// 4) Veo 3.1 - Lite Asli: Video • Bahan • 9:16 • Render 360p (10 cr) • 8 Dtk • x1 -> Download 360p Ukuran asli = 10 credits
 var ModelPresets = []ModelPreset{
 	{
 		ID:                 "omniflash-1.2",
-		Label:              "Omni 1.2 Flash",
+		Label:              "Omni 1.2 Flash — Hemat (360p → 720p Upscale)",
 		FlowTextMatch:      []string{"Omni 1.2 Flash", "Omni Flash 1.2"},
+		FlowSourceMode:     "Bahan",
 		DefaultDuration:    10,
+		RenderCredits:      10,
+		DownloadCredits:    1,
+		DefaultCredits:     11,
+		DefaultAspectRatio: "9:16",
+		RenderResolution:   "360p",
+		DefaultResolution:  "720p",
+		DownloadUpscale:    true,
+		OutputCount:        1,
+		Durations:          []int{10},
+		CreditsByDur:       map[int]int{10: 11},
+	},
+	{
+		ID:                 "omniflash-1.2-native720",
+		Label:              "Omni 1.2 Flash — Native 720p",
+		FlowTextMatch:      []string{"Omni 1.2 Flash", "Omni Flash 1.2"},
+		FlowSourceMode:     "Bahan",
+		DefaultDuration:    10,
+		RenderCredits:      30,
+		DownloadCredits:    0,
 		DefaultCredits:     30,
 		DefaultAspectRatio: "9:16",
+		RenderResolution:   "720p",
 		DefaultResolution:  "720p",
+		DownloadUpscale:    false,
+		OutputCount:        1,
 		Durations:          []int{10},
 		CreditsByDur:       map[int]int{10: 30},
 	},
 	{
-		ID:                 "veo-3.1-lite",
-		Label:              "Veo 3.1 - Lite",
+		ID:                 "veo-3.1-lite-up720",
+		Label:              "Veo 3.1 - Lite — Hemat (360p → 720p Upscale)",
 		FlowTextMatch:      []string{"Veo 3.1 - Lite", "Veo 3.1 Lite", "Veo 3 Lite", "Veo Lite"},
+		FlowSourceMode:     "Bahan",
 		DefaultDuration:    8,
+		RenderCredits:      10,
+		DownloadCredits:    1,
+		DefaultCredits:     11,
+		DefaultAspectRatio: "9:16",
+		RenderResolution:   "360p",
+		DefaultResolution:  "720p",
+		DownloadUpscale:    true,
+		OutputCount:        1,
+		Durations:          []int{8},
+		CreditsByDur:       map[int]int{8: 11},
+	},
+	{
+		ID:                 "veo-3.1-lite",
+		Label:              "Veo 3.1 - Lite — 360p Asli",
+		FlowTextMatch:      []string{"Veo 3.1 - Lite", "Veo 3.1 Lite", "Veo 3 Lite", "Veo Lite"},
+		FlowSourceMode:     "Bahan",
+		DefaultDuration:    8,
+		RenderCredits:      10,
+		DownloadCredits:    0,
 		DefaultCredits:     10,
 		DefaultAspectRatio: "9:16",
+		RenderResolution:   "360p",
 		DefaultResolution:  "360p",
+		DownloadUpscale:    false,
+		OutputCount:        1,
 		Durations:          []int{8},
 		CreditsByDur:       map[int]int{8: 10},
 	},
@@ -181,6 +260,23 @@ func PresetByID(id string) ModelPreset {
 		}
 	}
 	return ModelPresets[0]
+}
+
+func ApplyPresetToSettings(cur *Settings, preset ModelPreset) {
+	cur.DefaultModel = preset.ID
+	cur.DefaultSourceMode = preset.FlowSourceMode
+	cur.DefaultDuration = preset.DefaultDuration
+	cur.DefaultRenderCredits = preset.RenderCredits
+	cur.DefaultDownloadCredits = preset.DownloadCredits
+	cur.DefaultCreditsCost = preset.DefaultCredits
+	// Preserve user's chosen orientation (9:16 Portrait default, or 16:9 Landscape)
+	if cur.DefaultAspectRatio != "9:16" && cur.DefaultAspectRatio != "16:9" {
+		cur.DefaultAspectRatio = preset.DefaultAspectRatio
+	}
+	cur.DefaultRenderResolution = preset.RenderResolution
+	cur.DefaultResolution = preset.DefaultResolution
+	cur.DefaultDownloadUpscale = preset.DownloadUpscale
+	cur.DefaultOutputCount = preset.OutputCount
 }
 
 func shortID(prefix string) string {
@@ -232,43 +328,64 @@ func (s *Store) ensureDirs() {
 }
 
 func (s *Store) defaultState() PersistentState {
+	p := ModelPresets[0]
 	return PersistentState{
 		Accounts: []Account{},
 		Settings: Settings{
-			Mode:                   "live",
-			HeadlessGenerate:       false,
-			BrowserVisibleMigrated: true,
-			AutoDownload:           true,
-			AutoRotateAccount:    true,
-			DownloadDir:          s.DownloadsDir,
-			MasterPrompt:         "",
-			DefaultModel:         "omniflash-1.2",
-			DefaultDuration:      10,
-			DefaultCreditsCost:   30,
-			DefaultAspectRatio:   "9:16",
-			DefaultResolution:    "720p",
-			DefaultNativeAudio:   true,
-			DelayBetweenCardsSec: 2,
+			Mode:                    "live",
+			RenderMode:              "auto",
+			MaxParallel:             2,
+			HeadlessGenerate:        false,
+			BrowserVisibleMigrated:  true,
+			AutoDownload:            true,
+			AutoRotateAccount:       true,
+			DownloadDir:             s.DownloadsDir,
+			MasterPrompt:            "",
+			PromptMode:              "manual",
+			GeminiAPIKey:            "",
+			GeminiModel:             DefaultGeminiModel,
+			GeminiLanguage:          "en",
+			GeminiStyle:             "ugc",
+			GeminiCustomPrompt:      "",
+			GeminiAutoOnUpload:      true,
+			DefaultModel:            p.ID,
+			DefaultSourceMode:       p.FlowSourceMode,
+			DefaultDuration:         p.DefaultDuration,
+			DefaultRenderCredits:    p.RenderCredits,
+			DefaultDownloadCredits:  p.DownloadCredits,
+			DefaultCreditsCost:      p.DefaultCredits,
+			DefaultAspectRatio:      p.DefaultAspectRatio,
+			DefaultRenderResolution: p.RenderResolution,
+			DefaultResolution:       p.DefaultResolution,
+			DefaultDownloadUpscale:  p.DownloadUpscale,
+			DefaultOutputCount:      p.OutputCount,
+			DefaultNativeAudio:      true,
+			DelayBetweenCardsSec:    2,
 		},
 		History: []HistoryEntry{},
 	}
 }
 
 func (s *Store) defaultCards() []Card {
+	p := ModelPresets[0]
 	cards := make([]Card, 5)
 	for i := 0; i < 5; i++ {
 		cards[i] = Card{
-			Slot:          i + 1,
-			ID:            fmt.Sprintf("card-%d", i+1),
-			Model:         "omniflash-1.2",
-			Duration:      10,
-			CreditsCost:   30,
-			AspectRatio:   "9:16",
-			Resolution:    "720p",
-			NativeAudio:   true,
-			AccountID:     "auto",
-			Status:        "idle",
-			StatusMessage: "Siap",
+			Slot:             i + 1,
+			ID:               fmt.Sprintf("card-%d", i+1),
+			Model:            p.ID,
+			SourceMode:       p.FlowSourceMode,
+			Duration:         p.DefaultDuration,
+			CreditsCost:      p.DefaultCredits,
+			AspectRatio:      p.DefaultAspectRatio,
+			RenderResolution: p.RenderResolution,
+			Resolution:       p.DefaultResolution,
+			DownloadUpscale:  p.DownloadUpscale,
+			OutputCount:      p.OutputCount,
+			NativeAudio:      true,
+			AccountID:        "auto",
+			Status:           "idle",
+			StatusMessage:    "Siap",
 		}
 	}
 	return cards
@@ -286,13 +403,29 @@ func (s *Store) load() {
 	if s.state.Settings.Mode == "" {
 		s.state.Settings.Mode = "live"
 	}
-	// Normalize model to one of the 2 supported Google Flow presets & enforce its fixed specs!
+	if s.state.Settings.RenderMode != "manual" && s.state.Settings.RenderMode != "auto" {
+		s.state.Settings.RenderMode = "auto"
+	}
+	if s.state.Settings.MaxParallel < 1 {
+		s.state.Settings.MaxParallel = 2
+	} else if s.state.Settings.MaxParallel > 5 {
+		s.state.Settings.MaxParallel = 5
+	}
+	if s.state.Settings.PromptMode != "manual" && s.state.Settings.PromptMode != "gemini" {
+		s.state.Settings.PromptMode = "manual"
+	}
+	if gm := strings.TrimSpace(s.state.Settings.GeminiModel); gm == "" || gm == "gemini-2.5-flash" || gm == "gemini-2.0-flash" {
+		s.state.Settings.GeminiModel = DefaultGeminiModel
+	}
+	if s.state.Settings.GeminiLanguage != "en" && s.state.Settings.GeminiLanguage != "id" {
+		s.state.Settings.GeminiLanguage = "en"
+	}
+	if s.state.Settings.GeminiStyle == "" {
+		s.state.Settings.GeminiStyle = "ugc"
+	}
+	// Normalize model to one of the supported Google Flow presets & enforce its exact render/download specs!
 	preset := PresetByID(s.state.Settings.DefaultModel)
-	s.state.Settings.DefaultModel = preset.ID
-	s.state.Settings.DefaultDuration = preset.DefaultDuration
-	s.state.Settings.DefaultCreditsCost = preset.DefaultCredits
-	s.state.Settings.DefaultAspectRatio = preset.DefaultAspectRatio
-	s.state.Settings.DefaultResolution = preset.DefaultResolution
+	ApplyPresetToSettings(&s.state.Settings, preset)
 	if !s.state.Settings.BrowserVisibleMigrated {
 		s.state.Settings.HeadlessGenerate = false
 		s.state.Settings.BrowserVisibleMigrated = true
@@ -309,7 +442,11 @@ func (s *Store) load() {
 		if em := strings.TrimSpace(s.state.Accounts[i].Email); em != "" {
 			s.state.Accounts[i].Name = em
 		}
+		if s.state.Accounts[i].CreditResetInfo != "" {
+			s.state.Accounts[i].CreditResetInfo = NormalizeCreditResetInfo(s.state.Accounts[i].CreditResetInfo)
+		}
 	}
+	s.sortAccountsLocked()
 	if s.state.History == nil {
 		s.state.History = []HistoryEntry{}
 	}
@@ -348,20 +485,54 @@ func (s *Store) load() {
 	s.saveCardsLocked()
 }
 
+var (
+	reProductPlaceholder = regexp.MustCompile(`(?i)\{(?:produk|product)\}|\[(?:produk|product)\]`)
+	reExactProductPhrase = regexp.MustCompile(`(?i)\bthe exact product\b`)
+	reProdukIniPhrase    = regexp.MustCompile(`(?i)\bproduk ini\b`)
+)
+
+// InjectProductIntoPrompt weaves the card's ProductName directly into the prompt so Google Flow
+// knows the exact product name (supports {produk}/{product} placeholders, natural phrase injection,
+// or clean prefixing, without ever duplicating if already present).
+func InjectProductIntoPrompt(basePrompt, productName string) string {
+	p := strings.TrimSpace(basePrompt)
+	prod := strings.TrimSpace(productName)
+	if prod == "" || p == "" {
+		return p
+	}
+	if reProductPlaceholder.MatchString(p) {
+		return reProductPlaceholder.ReplaceAllString(p, prod)
+	}
+	if strings.Contains(strings.ToLower(p), strings.ToLower(prod)) {
+		return p
+	}
+	if loc := reExactProductPhrase.FindStringIndex(p); loc != nil {
+		return p[:loc[0]] + "the exact " + prod + " product" + p[loc[1]:]
+	}
+	if loc := reProdukIniPhrase.FindStringIndex(p); loc != nil {
+		return p[:loc[0]] + "produk " + prod + " ini" + p[loc[1]:]
+	}
+	return fmt.Sprintf("Product: %s. %s", prod, p)
+}
+
 func (s *Store) syncCardsWithSettingsLocked() {
 	st := s.state.Settings
 	for i := range s.cards {
 		s.cards[i].Model = st.DefaultModel
+		s.cards[i].SourceMode = st.DefaultSourceMode
 		s.cards[i].Duration = st.DefaultDuration
 		s.cards[i].CreditsCost = st.DefaultCreditsCost
 		s.cards[i].AspectRatio = st.DefaultAspectRatio
+		s.cards[i].RenderResolution = st.DefaultRenderResolution
 		s.cards[i].Resolution = st.DefaultResolution
+		s.cards[i].DownloadUpscale = st.DefaultDownloadUpscale
+		s.cards[i].OutputCount = st.DefaultOutputCount
 		s.cards[i].NativeAudio = st.DefaultNativeAudio
+		basePrompt := st.MasterPrompt
 		if strings.TrimSpace(s.cards[i].PromptOverride) != "" {
-			s.cards[i].Prompt = s.cards[i].PromptOverride
-		} else {
-			s.cards[i].Prompt = st.MasterPrompt
+			basePrompt = s.cards[i].PromptOverride
 		}
+		s.cards[i].Prompt = InjectProductIntoPrompt(basePrompt, s.cards[i].ProductName)
 	}
 }
 
@@ -407,6 +578,108 @@ func (s *Store) SaveFlowConfig(cfg FlowConfig) (FlowConfig, error) {
 		return cfg, err
 	}
 	return cfg, os.WriteFile(s.ConfigPath, b, 0o644)
+}
+
+var (
+	reResetDayMonth = regexp.MustCompile(`(?i)(\d{1,2})\s+([a-z]{3,12})`)
+	reResetMonthDay = regexp.MustCompile(`(?i)\b(jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|et)?|apr(?:il)?|may|mei|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust)?|agu(?:stus)?|agt|sep(?:t|tember)?|oct(?:ober)?|okt(?:ober)?|nov(?:ember)?|dec(?:ember)?|des(?:ember)?)\s+(\d{1,2})\b`)
+	reResetTime     = regexp.MustCompile(`(?i)(?:pukul|at|jam)?\s*(\d{1,2})[:.](\d{2})(?:\s*(am|pm))?`)
+)
+
+func shortEngMonth(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "jan", "january", "januari":
+		return "Jan"
+	case "feb", "february", "februari":
+		return "Feb"
+	case "mar", "march", "maret":
+		return "Mar"
+	case "apr", "april":
+		return "Apr"
+	case "may", "mei":
+		return "May"
+	case "jun", "june", "juni":
+		return "Jun"
+	case "jul", "july", "juli":
+		return "Jul"
+	case "aug", "august", "agu", "agt", "agustus":
+		return "Aug"
+	case "sep", "sept", "september":
+		return "Sep"
+	case "oct", "october", "okt", "oktober":
+		return "Oct"
+	case "nov", "november":
+		return "Nov"
+	case "dec", "december", "des", "desember":
+		return "Dec"
+	default:
+		return ""
+	}
+}
+
+// NormalizeCreditResetInfo converts Indonesian or English Flow reset strings into a uniform,
+// compact format: "Resets on 19 Dec at 15:35" so every account card displays the full date & time cleanly.
+func NormalizeCreditResetInfo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	day := ""
+	month := ""
+	if m := reResetDayMonth.FindStringSubmatch(s); len(m) == 3 {
+		if mon := shortEngMonth(m[2]); mon != "" {
+			day = strings.TrimLeft(m[1], "0")
+			if day == "" {
+				day = m[1]
+			}
+			month = mon
+		}
+	}
+	if month == "" {
+		if m := reResetMonthDay.FindStringSubmatch(s); len(m) == 3 {
+			if mon := shortEngMonth(m[1]); mon != "" {
+				day = strings.TrimLeft(m[2], "0")
+				if day == "" {
+					day = m[2]
+				}
+				month = mon
+			}
+		}
+	}
+	if day == "" || month == "" {
+		return s
+	}
+
+	timePart := ""
+	if tm := reResetTime.FindStringSubmatch(s); len(tm) >= 3 {
+		h, _ := strconv.Atoi(tm[1])
+		min := tm[2]
+		ampm := strings.ToLower(strings.TrimSpace(tm[3]))
+		if ampm == "pm" && h < 12 {
+			h += 12
+		} else if ampm == "am" && h == 12 {
+			h = 0
+		}
+		timePart = fmt.Sprintf(" at %02d:%s", h, min)
+	}
+	return fmt.Sprintf("Resets on %s %s%s", day, month, timePart)
+}
+
+func accountSortKey(a Account) string {
+	if em := strings.TrimSpace(a.Email); em != "" {
+		return strings.ToLower(em)
+	}
+	return strings.ToLower(strings.TrimSpace(a.Name))
+}
+
+func (s *Store) sortAccountsLocked() {
+	sort.SliceStable(s.state.Accounts, func(i, j int) bool {
+		ki, kj := accountSortKey(s.state.Accounts[i]), accountSortKey(s.state.Accounts[j])
+		if ki != kj {
+			return ki < kj
+		}
+		return s.state.Accounts[i].ID < s.state.Accounts[j].ID
+	})
 }
 
 func (s *Store) GetAccounts() []Account {
@@ -501,6 +774,7 @@ func (s *Store) AddAccount(name, email string, credits int, notes string) Accoun
 		CreatedAt:     time.Now().Format(time.RFC3339),
 	}
 	s.state.Accounts = append(s.state.Accounts, acc)
+	s.sortAccountsLocked()
 	if s.state.ActiveAccountID == "" {
 		s.state.ActiveAccountID = acc.ID
 	}
@@ -517,8 +791,13 @@ func (s *Store) UpdateAccount(id string, fn func(a *Account)) (Account, error) {
 			if s.state.Accounts[i].Credits < 0 {
 				s.state.Accounts[i].Credits = 0
 			}
+			if s.state.Accounts[i].CreditResetInfo != "" {
+				s.state.Accounts[i].CreditResetInfo = NormalizeCreditResetInfo(s.state.Accounts[i].CreditResetInfo)
+			}
+			updated := s.state.Accounts[i]
+			s.sortAccountsLocked()
 			s.saveStateLocked()
-			return s.state.Accounts[i], nil
+			return updated, nil
 		}
 	}
 	return Account{}, fmt.Errorf("akun tidak ditemukan")
@@ -587,11 +866,11 @@ func (s *Store) UpdateCard(slot int, fn func(c *Card)) (Card, error) {
 		return Card{}, fmt.Errorf("kartu %d tidak ditemukan", slot)
 	}
 	fn(&s.cards[slot-1])
+	basePrompt := s.state.Settings.MasterPrompt
 	if strings.TrimSpace(s.cards[slot-1].PromptOverride) != "" {
-		s.cards[slot-1].Prompt = s.cards[slot-1].PromptOverride
-	} else {
-		s.cards[slot-1].Prompt = s.state.Settings.MasterPrompt
+		basePrompt = s.cards[slot-1].PromptOverride
 	}
+	s.cards[slot-1].Prompt = InjectProductIntoPrompt(basePrompt, s.cards[slot-1].ProductName)
 	s.saveCardsLocked()
 	return s.cards[slot-1], nil
 }

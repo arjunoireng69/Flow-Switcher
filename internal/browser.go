@@ -439,6 +439,7 @@ type SessionCheckResult struct {
 	DetectedCredits *int   `json:"detectedCredits"`
 	CreditResetInfo string `json:"creditResetInfo"`
 	DetectedEmail   string `json:"detectedEmail"`
+	PlanTier        string `json:"planTier"` // "" | "pro" | "free"
 	URL             string `json:"url"`
 	Message         string `json:"message"`
 }
@@ -537,7 +538,20 @@ function extractCreditsAndReset(extraSelector) {
 		if (em) email = em[0];
 	}
 
-	return { credits, resetInfo, email };
+	// Extract plan tier (Google AI Pro / Ultra vs Free / Non-Pro)
+	let planTier = '';
+	const lowFull = fullText.toLowerCase();
+	const hasUpgradePrompt =
+		/upgrade\s*(?:to|ke)\s*(?:google\s*)?ai\s*pro|get\s*google\s*ai\s*pro|dapatkan\s*google\s*ai\s*pro|paket\s*gratis|free\s*plan|free\s*tier/i.test(lowFull);
+	const hasProSubscription =
+		/google\s*ai\s*(?:pro|ultra)|kelola\s*langganan|manage\s*subscription|ai\s*pro\s*member|anggota\s*ai\s*pro/i.test(lowFull);
+	if (hasUpgradePrompt && !/kelola\s*langganan|manage\s*subscription|google\s*ai\s*ultra/i.test(lowFull)) {
+		planTier = 'free';
+	} else if (hasProSubscription) {
+		planTier = 'pro';
+	}
+
+	return { credits, resetInfo, email, planTier };
 }
 `
 
@@ -650,6 +664,9 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 	chromedp.ListenTarget(tabCtx, func(ev any) {
 		switch e := ev.(type) {
 		case *network.EventResponseReceived:
+			if e.Response == nil {
+				return
+			}
 			u := strings.ToLower(e.Response.URL)
 			mime := strings.ToLower(e.Response.MimeType)
 			if strings.Contains(mime, "json") && (strings.Contains(u, "flow.google") || strings.Contains(u, "labs.google") || strings.Contains(u, "googleapis.com")) {
@@ -666,6 +683,7 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 				return
 			}
 			go func(rid network.RequestID) {
+				defer func() { _ = recover() }()
 				bCtx, bCancel := context.WithTimeout(tabCtx, 3*time.Second)
 				defer bCancel()
 				var body []byte
@@ -697,6 +715,7 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 		Credits     *int   `json:"credits"`
 		ResetInfo   string `json:"resetInfo"`
 		Email       string `json:"email"`
+		PlanTier    string `json:"planTier"`
 		Snippet     string `json:"snippet"`
 	}
 
@@ -722,6 +741,7 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 			credits: r.credits,
 			resetInfo: r.resetInfo,
 			email: r.email,
+			planTier: r.planTier,
 			snippet
 		};
 	})()`, parseCreditsAndResetJS, cfg.Selectors.CreditBadge)
@@ -840,6 +860,7 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 		DetectedCredits: out.Credits,
 		CreditResetInfo: out.ResetInfo,
 		DetectedEmail:   out.Email,
+		PlanTier:        out.PlanTier,
 	}, nil
 }
 
@@ -851,6 +872,7 @@ func (bm *BrowserManager) inspectTab(tabCtx context.Context) (SessionCheckResult
 		Credits   *int   `json:"credits"`
 		ResetInfo string `json:"resetInfo"`
 		Email     string `json:"email"`
+		PlanTier  string `json:"planTier"`
 		Ready     bool   `json:"ready"`
 	}
 
@@ -876,7 +898,7 @@ func (bm *BrowserManager) inspectTab(tabCtx context.Context) (SessionCheckResult
 		const hasAccountAvatar = Boolean(acctBtn) || Boolean(document.querySelector("img[src*='googleusercontent.com/a/']"));
 		const ready = document.readyState === 'complete' && bodyText.trim().length > 10;
 		const loggedInSignal = hasWorkspaceSignal || hasAccountAvatar || !hasSignIn;
-		return { hasSignIn: !loggedInSignal, credits: parsed.credits, resetInfo: parsed.resetInfo, email: parsed.email, ready };
+		return { hasSignIn: !loggedInSignal, credits: parsed.credits, resetInfo: parsed.resetInfo, email: parsed.email, planTier: parsed.planTier, ready };
 	})()`, parseCreditsAndResetJS, cfg.Selectors.CreditBadge)
 
 	if err := chromedp.Run(tabCtx,
@@ -909,6 +931,7 @@ func (bm *BrowserManager) inspectTab(tabCtx context.Context) (SessionCheckResult
 		DetectedCredits: inspect.Credits,
 		CreditResetInfo: inspect.ResetInfo,
 		DetectedEmail:   inspect.Email,
+		PlanTier:        inspect.PlanTier,
 		URL:             currentURL,
 		Message:         msg,
 	}, nil
@@ -1000,6 +1023,9 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 			if probed.DetectedEmail != "" {
 				res.DetectedEmail = probed.DetectedEmail
 			}
+			if probed.PlanTier != "" {
+				res.PlanTier = probed.PlanTier
+			}
 		}
 	}
 
@@ -1016,6 +1042,9 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 		if res.DetectedEmail != "" {
 			a.Email = res.DetectedEmail
 			a.Name = res.DetectedEmail
+		}
+		if res.PlanTier != "" {
+			a.PlanTier = res.PlanTier
 		}
 	})
 	bm.emit("accounts", bm.store.GetAccounts())
@@ -1064,6 +1093,9 @@ func (bm *BrowserManager) RefreshAccountCreditsLive(accountID string) (int, bool
 		if probed.DetectedEmail != "" {
 			a.Email = probed.DetectedEmail
 			a.Name = probed.DetectedEmail
+		}
+		if probed.PlanTier != "" {
+			a.PlanTier = probed.PlanTier
 		}
 	})
 	bm.emit("accounts", bm.store.GetAccounts())

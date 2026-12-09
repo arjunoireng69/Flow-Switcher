@@ -38,15 +38,19 @@ type QueueManager struct {
 	gemini *GeminiClient
 	emit   EmitFunc
 
-	mu             sync.Mutex
-	queue          []int
-	runningCancels map[int]context.CancelFunc
-	busyAccounts   map[string]int // accountID -> slot
-	slotSeq        map[int]int    // slot -> strictly ordered output sequence (01., 02., 03., ...)
-	failedSeq      map[int]int    // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
-	batchUsage     map[string]*batchAccountUsage
-	batchStartTime time.Time
-	stopRequested  bool
+	mu                sync.Mutex
+	queue             []int
+	runningCancels    map[int]context.CancelFunc
+	busyAccounts      map[string]int          // accountID -> slot
+	slotSeq           map[int]int             // slot -> strictly ordered output sequence (01., 02., 03., ...)
+	failedSeq         map[int]int             // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
+	cardTriedAccounts map[int]map[string]bool // slot -> accounts that already failed/had insufficient credits in this run
+	batchUsage        map[string]*batchAccountUsage
+	batchStartTime    time.Time
+	stopRequested     bool
+
+	// Optional test seam for simulating generation failures/account switches deterministically in unit tests.
+	runGenOverride func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error)
 
 	geminiMu       sync.Mutex
 	lastGeminiCall time.Time
@@ -54,17 +58,18 @@ type QueueManager struct {
 
 func NewQueueManager(store *Store, bm *BrowserManager, flow *FlowAutomation, emit EmitFunc) *QueueManager {
 	return &QueueManager{
-		store:          store,
-		bm:             bm,
-		flow:           flow,
-		gemini:         NewGeminiClient(),
-		emit:           emit,
-		queue:          []int{},
-		runningCancels: map[int]context.CancelFunc{},
-		busyAccounts:   map[string]int{},
-		slotSeq:        map[int]int{},
-		failedSeq:      map[int]int{},
-		batchUsage:     map[string]*batchAccountUsage{},
+		store:             store,
+		bm:                bm,
+		flow:              flow,
+		gemini:            NewGeminiClient(),
+		emit:              emit,
+		queue:             []int{},
+		runningCancels:    map[int]context.CancelFunc{},
+		busyAccounts:      map[string]int{},
+		slotSeq:           map[int]int{},
+		failedSeq:         map[int]int{},
+		cardTriedAccounts: map[int]map[string]bool{},
+		batchUsage:        map[string]*batchAccountUsage{},
 	}
 }
 
@@ -161,26 +166,37 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		return Account{}, false, fmt.Errorf(`Belum ada akun Flow! Tambah minimal 1 akun di sidebar kiri lalu klik "Login".`)
 	}
 
-	// Manual mode: respect the card's explicitly pinned account (if set and not "auto").
+	// Manual mode: respect the card's explicitly pinned account (if set and not "auto"),
+	// UNLESS it already failed/was tried or its known credits are below requirement (when AutoRotateAccount is on, auto-switch!).
 	if settings.RenderMode == "manual" && card.AccountID != "" && card.AccountID != "auto" {
 		pinned, ok := qm.store.GetAccountByID(card.AccountID)
 		if !ok {
-			return Account{}, false, fmt.Errorf("Akun untuk Kartu %d tidak ditemukan.", card.Slot)
+			if !settings.AutoRotateAccount {
+				return Account{}, false, fmt.Errorf("Akun untuk Kartu %d tidak ditemukan.", card.Slot)
+			}
+		} else {
+			pinnedNeed := effectiveCostForAccount(card, pinned)
+			pinnedLowCredits := (pinned.CreditsSynced && pinned.Credits < pinnedNeed) || (!pinned.CreditsSynced && pinned.Credits > 0 && pinned.Credits < pinnedNeed)
+			if !tried[pinned.ID] && !pinnedLowCredits {
+				if qm.busyAccounts[pinned.ID] != 0 {
+					// Wait in queue until this specific account finishes its current card
+					return Account{}, false, nil
+				}
+				qm.busyAccounts[pinned.ID] = card.Slot
+				return pinned, true, nil
+			}
+			if !settings.AutoRotateAccount {
+				return Account{}, false, fmt.Errorf(`Kredit akun "%s" untuk Kartu %d tidak mencukupi (butuh %d cr, sisa %d cr).`, pinned.Name, card.Slot, pinnedNeed, pinned.Credits)
+			}
+			// Pinned account has insufficient credits or already failed -> fall through to Auto-Switch highest-credit account!
+			tried[pinned.ID] = true
 		}
-		if tried[pinned.ID] {
-			return Account{}, false, fmt.Errorf(`Kredit akun "%s" untuk Kartu %d sudah habis.`, pinned.Name, card.Slot)
-		}
-		if qm.busyAccounts[pinned.ID] != 0 {
-			// Wait in queue until this specific account finishes its current card
-			return Account{}, false, nil
-		}
-		qm.busyAccounts[pinned.ID] = card.Slot
-		return pinned, true, nil
 	}
 
-	// Auto-Switch mode (or unpinned card): pick an available account with sufficient credits.
-	// For the 11-credit Pro preset, prioritize PRO accounts (11 cr) over Non-Pro accounts (30 cr fallback),
-	// and never pick a Non-Pro account with < 30 credits!
+	// Auto-Switch mode (or fallback from failed/low-credit pinned account):
+	// 1) Strictly SKIP any account whose credits do not meet the requirement (11 cr Pro / 30 cr Non-Pro).
+	// 2) Prioritize PRO accounts (11 cr) over Non-Pro (30 cr fallback) when using the 11-credit Hemat preset.
+	// 3) ALWAYS prioritize the account with the HIGHEST remaining credits first!
 	active, _ := qm.store.GetActiveAccount()
 	hasBusyEligible := false
 	prefersPro := card.Model == "omniflash-1.2" && card.DownloadUpscale
@@ -196,7 +212,7 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		if a.CreditsSynced && a.Credits < need {
 			return false
 		}
-		if !a.CreditsSynced && settings.AutoRotateAccount && a.Credits > 0 && a.Credits < need {
+		if !a.CreditsSynced && a.Credits > 0 && a.Credits < need {
 			return false
 		}
 		return true
@@ -218,25 +234,28 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 	if len(freeCandidates) > 0 {
 		sort.SliceStable(freeCandidates, func(i, j int) bool {
 			ai, aj := freeCandidates[i], freeCandidates[j]
-			// 1) When using the 11-credit Hemat preset, ALWAYS prefer PRO (11 cr) before Non-Pro (30 cr)!
+			// 1) Prefer accounts with known sufficient credits over unverified 0-credit accounts
+			aiKnown := ai.Credits >= effectiveCostForAccount(card, ai)
+			ajKnown := aj.Credits >= effectiveCostForAccount(card, aj)
+			if aiKnown != ajKnown {
+				return aiKnown
+			}
+			// 2) When using the 11-credit Hemat preset, prefer PRO (11 cr) before Non-Pro (30 cr)
 			if prefersPro {
 				pi, pj := tierPriority(ai), tierPriority(aj)
 				if pi != pj {
 					return pi < pj
 				}
 			}
-			// 2) Keep active account first in sequential mode (1x)
-			if settings.MaxParallel <= 1 {
-				if ai.ID == active.ID && aj.ID != active.ID {
-					return true
-				}
-				if aj.ID == active.ID && ai.ID != active.ID {
-					return false
-				}
-				return false
+			// 3) ALWAYS pick the account with the HIGHEST remaining credits first!
+			if ai.Credits != aj.Credits {
+				return ai.Credits > aj.Credits
 			}
-			// 3) In parallel mode, balance across highest remaining credits first
-			return ai.Credits > aj.Credits
+			// 4) Tie-breaker: keep active account first if credits are equal
+			if ai.ID == active.ID && aj.ID != active.ID {
+				return true
+			}
+			return false
 		})
 
 		pick := freeCandidates[0]
@@ -245,7 +264,7 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 			qm.emit("active_account", pick.ID)
 			qm.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf(`[AUTO-SWITCH] Kredit "%s" tidak cukup (%d cr) → pindah otomatis ke "%s" (%d cr).`, active.Name, active.Credits, pick.Name, pick.Credits),
+				Message: fmt.Sprintf(`[AUTO-SWITCH] Kredit "%s" tidak cukup (%d cr) → skip & pindah ke "%s" (%d cr).`, active.Name, active.Credits, pick.Name, pick.Credits),
 			})
 		}
 		qm.busyAccounts[pick.ID] = card.Slot
@@ -257,22 +276,30 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		return Account{}, false, nil
 	}
 
-	// Fallback for live mode if user has accounts but none marked logged_in yet (let browser check session on first idle account)
+	// Fallback for live mode if user has accounts but none marked logged_in yet (still skip low credits & prefer highest credits!)
 	if settings.Mode == "live" {
+		var fallbackCands []Account
 		for _, a := range accounts {
 			need := effectiveCostForAccount(card, a)
-			if tried[a.ID] || (a.CreditsSynced && a.Credits < need) {
+			if tried[a.ID] || (a.CreditsSynced && a.Credits < need) || (!a.CreditsSynced && a.Credits > 0 && a.Credits < need) {
 				continue
 			}
 			if qm.busyAccounts[a.ID] != 0 {
 				return Account{}, false, nil
 			}
-			qm.busyAccounts[a.ID] = card.Slot
-			return a, true, nil
+			fallbackCands = append(fallbackCands, a)
+		}
+		if len(fallbackCands) > 0 {
+			sort.SliceStable(fallbackCands, func(i, j int) bool {
+				return fallbackCands[i].Credits > fallbackCands[j].Credits
+			})
+			pick := fallbackCands[0]
+			qm.busyAccounts[pick.ID] = card.Slot
+			return pick, true, nil
 		}
 	}
 
-	return Account{}, false, fmt.Errorf("Semua akun yang login kreditnya sudah habis (butuh minimal %d cr Pro / 30 cr Non-Pro).", cost)
+	return Account{}, false, fmt.Errorf("Semua akun yang tersedia sudah dicoba atau kreditnya tidak mencukupi (butuh minimal %d cr Pro / 30 cr Non-Pro).", cost)
 }
 
 func (qm *QueueManager) containsSlotLocked(slot int) bool {
@@ -301,6 +328,7 @@ func (qm *QueueManager) effectiveMaxParallel() int {
 func (qm *QueueManager) ClearFailedSeq(slot int) {
 	qm.mu.Lock()
 	delete(qm.failedSeq, slot)
+	delete(qm.cardTriedAccounts, slot)
 	qm.mu.Unlock()
 }
 
@@ -351,6 +379,7 @@ func (qm *QueueManager) EnqueueSingle(slot int) (QueueStatus, error) {
 		delete(qm.failedSeq, slot)
 		qm.slotSeq[slot] = qm.nextBaseSeqLocked() + 1
 	}
+	delete(qm.cardTriedAccounts, slot)
 	qm.stopRequested = false
 	qm.queue = append(qm.queue, slot)
 	qm.mu.Unlock()
@@ -429,6 +458,7 @@ func (qm *QueueManager) EnqueueAllSequential() (QueueStatus, error) {
 			nextSeq++
 			qm.slotSeq[slot] = nextSeq
 		}
+		delete(qm.cardTriedAccounts, slot)
 		qm.queue = append(qm.queue, slot)
 		added++
 		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
@@ -559,7 +589,11 @@ func (qm *QueueManager) dispatch() {
 				continue
 			}
 
-			acc, acquired, err := qm.acquireAccountLocked(card, map[string]bool{})
+			triedCopy := map[string]bool{}
+			for id, v := range qm.cardTriedAccounts[slot] {
+				triedCopy[id] = v
+			}
+			acc, acquired, err := qm.acquireAccountLocked(card, triedCopy)
 			if err != nil {
 				qm.queue = append(qm.queue[:i], qm.queue[i+1:]...)
 				i--
@@ -612,10 +646,14 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 
 	// Release running slot & account lock cleanly on exit, then dispatch next pending cards!
 	currentAccID := acc.ID
+	requeued := false
 	defer func() {
 		qm.mu.Lock()
 		delete(qm.runningCancels, slot)
-		delete(qm.slotSeq, slot)
+		if !requeued {
+			delete(qm.slotSeq, slot)
+			delete(qm.cardTriedAccounts, slot)
+		}
 		if currentAccID != "" && qm.busyAccounts[currentAccID] == slot {
 			delete(qm.busyAccounts, currentAccID)
 		}
@@ -803,7 +841,13 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 
 	var res GenerationResult
 	var err error
-	triedAccounts := map[string]bool{acc.ID: true}
+	triedAccounts := map[string]bool{}
+	qm.mu.Lock()
+	for id, v := range qm.cardTriedAccounts[slot] {
+		triedAccounts[id] = v
+	}
+	qm.mu.Unlock()
+	triedAccounts[acc.ID] = true
 	creditsBefore := acc.Credits
 	wasSyncedBefore := acc.CreditsSynced
 
@@ -824,7 +868,7 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		estCost := effectiveCostForAccount(card, acc)
 		qm.emit("log", LogEntry{
 			Level:   "info",
-			Message: fmt.Sprintf(`[Kartu %d] Mulai generate (%s • %ds • est. %d cr) via "%s" [%s]`, slot, card.Model, card.Duration, estCost, acc.Name, settings.Mode),
+			Message: fmt.Sprintf(`[Kartu %d] Mulai generate (%s • %ds • est. %d cr) via "%s" (%d cr) [%s]`, slot, card.Model, card.Duration, estCost, acc.Name, acc.Credits, settings.Mode),
 		})
 
 		lastLoggedStage := ""
@@ -854,32 +898,58 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 			}
 		}
 
-		if settings.Mode == "demo" {
+		if qm.runGenOverride != nil {
+			res, err = qm.runGenOverride(ctx, card, acc, onProgress)
+		} else if settings.Mode == "demo" {
 			res, err = qm.flow.RunDemoGeneration(ctx, card, acc, onProgress)
 		} else {
 			res, err = qm.flow.RunLiveGeneration(ctx, card, acc, onProgress)
 		}
 
-		// Mid-flight insufficient credits: release current account and try switching to another idle account!
-		if err != nil && errors.Is(err, ErrInsufficientCredits) {
-			qm.emit("log", LogEntry{
-				Level:   "warn",
-				Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kehabisan kredit di Flow — mencari akun berikutnya untuk Kartu #%d...`, acc.Name, slot),
-			})
+		// Auto-switch to another highest-credit account on ANY account/render/upload/timeout/credit error
+		// (never switch if user explicitly canceled or stopped the queue).
+		qm.mu.Lock()
+		stopped := qm.stopRequested
+		qm.mu.Unlock()
+		if err != nil && ctx.Err() == nil && !stopped && settings.AutoRotateAccount && attempt < 5 {
+			if settings.Mode == "live" && qm.bm != nil && !acc.IsVirtual {
+				qm.bm.CloseChromeOnly(acc.ID)
+			}
+			if errors.Is(err, ErrInsufficientCredits) {
+				qm.emit("log", LogEntry{
+					Level:   "warn",
+					Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kehabisan kredit di Flow — otomatis pindah ke akun lain (kredit terbanyak) untuk Kartu #%d...`, acc.Name, slot),
+				})
+			} else {
+				qm.emit("log", LogEntry{
+					Level:   "warn",
+					Message: fmt.Sprintf(`[AUTO-SWITCH] Kartu #%d kendala di "%s" (%v) — otomatis switch ke akun lain...`, slot, acc.Name, err),
+				})
+			}
 			qm.mu.Lock()
 			if currentAccID != "" && qm.busyAccounts[currentAccID] == slot {
 				delete(qm.busyAccounts, currentAccID)
 				currentAccID = ""
 			}
 			nextAcc, acquired, acqErr := qm.acquireAccountLocked(card, triedAccounts)
-			qm.mu.Unlock()
 			if acqErr != nil {
-				err = acqErr
+				qm.mu.Unlock()
+				// Keep the original descriptive error if no more accounts exist to switch to
+				if !errors.Is(err, ErrInsufficientCredits) {
+					err = fmt.Errorf("%v (semua akun cadangan sudah dicoba)", err)
+				} else {
+					err = acqErr
+				}
 				break
 			}
 			if !acquired {
-				// Re-queue this slot at the front so it retries as soon as another account frees up
-				qm.mu.Lock()
+				// Save triedAccounts so when re-dispatched, this card NEVER picks the same failed account again!
+				savedTried := map[string]bool{}
+				for id, v := range triedAccounts {
+					savedTried[id] = v
+				}
+				qm.cardTriedAccounts[slot] = savedTried
+				requeued = true
 				if !qm.stopRequested {
 					qm.queue = append([]int{slot}, qm.queue...)
 				}
@@ -887,13 +957,18 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 				_, _ = qm.store.UpdateCard(slot, func(c *Card) {
 					c.Status = "queued"
 					c.Progress = 0
-					c.StatusMessage = "Menunggu akun lain yang luang..."
+					c.StatusMessage = "Switch akun — menunggu akun lain yang luang..."
 				})
 				return
 			}
+			qm.mu.Unlock()
 			acc = nextAcc
 			currentAccID = nextAcc.ID
 			triedAccounts[nextAcc.ID] = true
+			qm.emit("log", LogEntry{
+				Level:   "info",
+				Message: fmt.Sprintf(`[AUTO-SWITCH] Kartu #%d dilanjutkan pakai "%s" (%d cr).`, slot, nextAcc.Name, nextAcc.Credits),
+			})
 			continue
 		}
 		break

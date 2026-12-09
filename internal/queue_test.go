@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,8 +94,8 @@ func TestSequentialQueueAndAutoRotate(t *testing.T) {
 	if c3.Status != "idle" {
 		t.Fatalf("expected card 3 (no image) to remain idle, got %q", c3.Status)
 	}
-	if c1.UsedAccountName != "a@example.com" || c2.UsedAccountName != "b@example.com" {
-		t.Fatalf("auto-rotate / email-sync mismatch: c1=%s c2=%s", c1.UsedAccountName, c2.UsedAccountName)
+	if c1.UsedAccountName != "b@example.com" || c2.UsedAccountName != "b@example.com" {
+		t.Fatalf("expected highest-credit account (b@example.com, 150 cr) to be prioritized, got c1=%s c2=%s", c1.UsedAccountName, c2.UsedAccountName)
 	}
 	if c1.VideoFileName != "01. Automatic Soap Dispenser.mp4" {
 		t.Fatalf("expected SS 1 ordered filename, got %q", c1.VideoFileName)
@@ -460,5 +462,90 @@ func TestGenerateAllSkipsCompletedAndSavedCards(t *testing.T) {
 	// Clicking Generate All again when all cards are saved should NOT re-run anything!
 	if _, err := qm.EnqueueAllSequential(); err == nil {
 		t.Fatalf("expected informative error when all cards are already saved")
+	}
+}
+
+func TestHighestCreditsPrioritySkipLowAndAutoSwitchOnAnyError(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	// Add accounts in mixed order: low-credit account (must be skipped) + 3 Pro accounts with 200, 1020, 500 credits
+	lowAcc := store.AddAccount("Low", "low@example.com", 4, "")
+	medAcc := store.AddAccount("Med", "med@example.com", 200, "")
+	topAcc := store.AddAccount("Top", "top@example.com", 1020, "")
+	midAcc := store.AddAccount("Mid", "mid@example.com", 500, "")
+	for _, id := range []string{lowAcc.ID, medAcc.ID, topAcc.ID, midAcc.ID} {
+		_, _ = store.UpdateAccount(id, func(a *Account) {
+			a.Status = "logged_in"
+			a.PlanTier = "pro"
+			a.CreditsSynced = true
+		})
+	}
+
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoDownload = true
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img := writeDummyTestImage(t, tmp, "TJean_Oven.png")
+	_, _ = store.UpdateCard(1, func(c *Card) {
+		c.ImagePath = img
+		c.ImageName = "TJean_Oven.png"
+		c.ProductName = "TJean Oven"
+	})
+
+	var attemptOrder []string
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		attemptOrder = append(attemptOrder, acc.Name)
+		switch acc.Name {
+		case "top@example.com":
+			return GenerationResult{}, fmt.Errorf("Google Flow error: Terjadi error. Coba lagi.")
+		case "mid@example.com":
+			return GenerationResult{}, fmt.Errorf("Upload gambar Kartu #1 ke Google Flow gagal/terlalu lama (>45 detik).")
+		case "med@example.com":
+			outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
+			_ = os.WriteFile(outPath, []byte("fake-mp4-video-bytes"), 0o644)
+			return GenerationResult{
+				FileName:          outName,
+				LocalPath:         outPath,
+				ActualCreditsCost: 11,
+			}, nil
+		default:
+			return GenerationResult{}, fmt.Errorf("unexpected account picked: %s", acc.Name)
+		}
+	}
+
+	if _, err := qm.EnqueueSingle(1); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		if !qm.GetStatus().IsRunning && c1.Status == "completed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	c1, _ := store.GetCard(1)
+	if c1.Status != "completed" {
+		t.Fatalf("expected card 1 to auto-switch and complete, got status=%q err=%q attempts=%v", c1.Status, c1.Error, attemptOrder)
+	}
+	wantOrder := "top@example.com -> mid@example.com -> med@example.com"
+	gotOrder := strings.Join(attemptOrder, " -> ")
+	if gotOrder != wantOrder {
+		t.Fatalf("expected highest-credit switch order %q (skipping low@example.com), got %q", wantOrder, gotOrder)
+	}
+	if c1.UsedAccountName != "med@example.com" {
+		t.Fatalf("expected final used account med@example.com, got %q", c1.UsedAccountName)
 	}
 }

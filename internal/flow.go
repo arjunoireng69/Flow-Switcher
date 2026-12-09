@@ -1452,15 +1452,14 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] File gambar terpilih, menunggu Flow selesai memuat gambar..."})
 			}
 
-			// STRICTLY WAIT until Flow finishes uploading the image 100% (up to 90s!) before typing/submitting prompt!
-			// While Flow shows e.g. "47%" on the blurred card or a blurred placeholder in the composer,
-			// we NEVER proceed until 0%..99% finishes AND the new sharp <img> is 100% loaded & stable!
+			// STRICTLY WAIT until Flow finishes uploading the image 100% (up to 45s) before typing/submitting prompt!
+			// If Flow shows an upload error or stalls for 45s, fail fast so QueueManager immediately switches to another account.
 			onProgress(42, "Menunggu upload gambar ke Flow sampai 100%...")
 			imgReady := false
 			lastUploadPct := ""
 			stableReadyTicks := 0
 			lastDiagUploadAt := time.Now()
-			imgDeadline := time.Now().Add(90 * time.Second)
+			imgDeadline := time.Now().Add(45 * time.Second)
 			for time.Now().Before(imgDeadline) {
 				if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
 					return GenerationResult{}, err
@@ -1471,6 +1470,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					ComposerHasChip   bool   `json:"composerHasChip"`
 					UploadPct         string `json:"uploadPct"`
 					Uploading         bool   `json:"uploading"`
+					UploadErr         string `json:"uploadErr"`
 				}
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
 					%s
@@ -1516,8 +1516,36 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						low.includes('mengunggah') || low.includes('uploading');
 					// Still uploading if active <100 percent badge, spinner, OR attachment chip exists without loaded sharp <img> yet
 					const uploading = hasActivePct || hasSpinner || (composerHasChip && !composerImgLoaded && !hasNewLoadedImg);
-					return { composerImgLoaded, hasNewLoadedImg, composerHasChip, uploadPct, uploading };
+					let uploadErr = '';
+					for (const l of bodyText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+						const ll = l.toLowerCase();
+						if (l.length < 160 && (
+							ll.includes('gagal mengunggah') || ll.includes('upload failed') ||
+							ll.includes('failed to upload') || ll.includes('tidak dapat mengunggah') ||
+							ll.includes('terjadi error') || ll.includes('terjadi kesalahan') ||
+							ll.includes('something went wrong') || ll.includes('kredit tidak cukup') ||
+							ll.includes('not enough credits') || ll.includes('insufficient credits')
+						)) {
+							uploadErr = l;
+							break;
+						}
+					}
+					return { composerImgLoaded, hasNewLoadedImg, composerHasChip, uploadPct, uploading, uploadErr };
 				})()`, smartDomHelperJS, pickMainComposerJS, string(beforeImgSrcsJSON), sel.PromptInput), &imgState))
+
+				if imgState.UploadErr != "" {
+					lowUpErr := strings.ToLower(imgState.UploadErr)
+					if strings.Contains(lowUpErr, "kredit tidak cukup") || strings.Contains(lowUpErr, "not enough credits") || strings.Contains(lowUpErr, "insufficient credits") {
+						_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+							a.Credits = 0
+							a.CreditsSynced = true
+						})
+						fa.emit("accounts", fa.store.GetAccounts())
+						fa.bm.CloseChromeOnly(acc.ID)
+						return GenerationResult{}, fmt.Errorf("%w: %s", ErrInsufficientCredits, imgState.UploadErr)
+					}
+					return GenerationResult{}, fmt.Errorf("Gagal upload gambar ke Google Flow: %s", imgState.UploadErr)
+				}
 
 				if imgState.UploadPct != "" && imgState.UploadPct != lastUploadPct {
 					lastUploadPct = imgState.UploadPct
@@ -1540,7 +1568,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				}
 			}
 			if !imgReady {
-				return GenerationResult{}, fmt.Errorf("Upload gambar Kartu #%d ke Google Flow belum mencapai 100%% setelah 90 detik. Cek koneksi lalu coba lagi.", card.Slot)
+				return GenerationResult{}, fmt.Errorf("Upload gambar Kartu #%d ke Google Flow gagal/terlalu lama (>45 detik).", card.Slot)
 			}
 			fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[FLOW] Gambar Kartu #%d selesai diupload 100%%!", card.Slot)})
 			_ = sleepCtx(ctx, 600*time.Millisecond)
@@ -1975,15 +2003,41 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 
 	// Step 7: Smart Interactive Poll — handles Flow's Model Radio (SS2), "Selalu setujui di project" (SS3),
-	// and detects video completion (Network MP4, new <video>, or new media card)!
+	// detects errors/stalls fast (so QueueManager switches accounts immediately), and detects video completion!
 	maxWait := time.Duration(cfg.Timeouts.GenerationMaxMs) * time.Millisecond
-	if maxWait <= 0 {
-		maxWait = 5 * time.Minute
+	if maxWait <= 0 || maxWait > 3*time.Minute {
+		maxWait = 3 * time.Minute
 	}
 	pollInterval := time.Duration(cfg.Timeouts.PollIntervalMs) * time.Millisecond
 	if pollInterval <= 0 {
 		pollInterval = 2000 * time.Millisecond
 	}
+
+	const flowErrorMatchJS = `
+		const isFlowErrorLine = (l) => {
+			if (!l || l.length > 180) return false;
+			const low = l.toLowerCase();
+			return low.includes('terjadi error') || low.includes('terjadi kesalahan') ||
+				low.includes('something went wrong') || low.includes('gagal membuat') ||
+				low.includes('failed to generate') || low.includes('generation failed') ||
+				low.includes('unable to generate') || low.includes('tidak dapat membuat') ||
+				low.includes('kredit tidak cukup') || low.includes('not enough credits') ||
+				low.includes('insufficient credits') || low.includes('kredit habis') ||
+				low.includes('out of credits') || low.includes('melanggar kebijakan') ||
+				low.includes('violates') || low.includes('gagal mengunggah') ||
+				low.includes('upload failed') || low.includes('quota exceeded') ||
+				low.includes('limit reached') || low.includes('batas tercapai') ||
+				low === 'coba lagi' || low === 'try again' ||
+				low.startsWith('error terjadi error') || low.endsWith('terjadi error. coba lagi.');
+		};
+	`
+
+	var existingErrCount int
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+		%s
+		const bodyText = document.body ? document.body.innerText : '';
+		return bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine).length;
+	})()`, flowErrorMatchJS), &existingErrCount))
 
 	// Count finished video cards in the main media grid (<video> or "play_circle*" cards WITHOUT a "%" progress badge).
 	// Note: Flow renders video thumbnails via canvas/background-image/sibling layers (not always nested <img>),
@@ -2030,6 +2084,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	lastAutoReplyAt := time.Time{}
 	stableDoneTicks := 0
 	sawRenderPct := false
+	lastSeenPct := ""
+	lastPctChangeAt := time.Now()
+	const noProgressStallLimit = 50 * time.Second
+	const frozenPctStallLimit = 105 * time.Second
 
 	for time.Since(start) < maxWait {
 		if err := sleepCtx(ctx, pollInterval); err != nil {
@@ -2186,8 +2244,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			AgentStillRunning  bool     `json:"agentStillRunning"`
 			AgentStartedRender bool     `json:"agentStartedRender"`
 			ErrorBanner        string   `json:"errorBanner"`
+			ErrorCount         int      `json:"errorCount"`
 		}
-		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			%s
 			const videos = Array.from(document.querySelectorAll('video'))
 				.filter(v => { const r = v.getBoundingClientRect(); return r.width > 80 && r.height > 80 && r.top > 50; })
 				.map(v => v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '')
@@ -2201,7 +2261,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') || lowTail.includes('sedang membuat') || lowTail.includes('generating your');
 
 			// Inspect every play_circle card in the main media grid:
-			// distinguish FINISHED cards (sharp <img>/<video>, no %) vs GENERATING cards (blurred grey box / shows 0%..99%)!
+			// distinguish FINISHED cards (sharp <img>/<video>, no %%) vs GENERATING cards (blurred grey box / shows 0%%..99%%)!
 			const finishedSet = new Set();
 			const generatingSet = new Set();
 			for (const v of Array.from(document.querySelectorAll('video'))) {
@@ -2221,7 +2281,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					const r = cur.getBoundingClientRect();
 					if (r.width >= 100 && r.height >= 100 && r.width <= 720 && r.height <= 800) {
 						const cardTxt = cur.innerText || '';
-						const hasPct = /\b\d{1,3}%/.test(cardTxt);
+						const hasPct = /\b\d{1,3}%%/.test(cardTxt);
 						if (!hasPct) {
 							finishedSet.add(cur);
 						} else {
@@ -2238,24 +2298,12 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
 				return t.includes('download') || t.includes('unduh');
 			}).length;
-			const pctMatch = bodyText.match(/\b(\d{1,3})%/);
-			const flowPct = pctMatch ? pctMatch[1] + '%' : '';
-			let errorBanner = '';
-			const errLines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-			for (const l of errLines) {
-				const low = l.toLowerCase();
-				if (l.length < 160 && (
-					low.includes('gagal membuat') || low.includes('failed to generate') ||
-					low.includes('kredit tidak cukup') || low.includes('not enough credits') ||
-					low.includes('melanggar kebijakan') || low.includes('violates') ||
-					low.includes('something went wrong') || low.includes('terjadi kesalahan')
-				)) {
-					errorBanner = l;
-					break;
-				}
-			}
-			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, errorBanner };
-		})()`, &pollState))
+			const pctMatch = bodyText.match(/\b(\d{1,3})%%/);
+			const flowPct = pctMatch ? pctMatch[1] + '%%' : '';
+			const errLines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine);
+			const errorBanner = errLines.length > 0 ? errLines[errLines.length - 1] : '';
+			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, errorBanner, errorCount: errLines.length };
+		})()`, flowErrorMatchJS), &pollState))
 
 		// If Mode B Flow Agent stopped to ask a clarifying question or waits after a radio option is checked
 		// instead of rendering video, automatically reply to confirm & start generation immediately (up to 3x)!
@@ -2330,9 +2378,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 		}
 
-		if pollState.ErrorBanner != "" {
+		if pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount {
 			lowErr := strings.ToLower(pollState.ErrorBanner)
-			if strings.Contains(lowErr, "kredit tidak cukup") || strings.Contains(lowErr, "not enough credits") || strings.Contains(lowErr, "kredit habis") {
+			if strings.Contains(lowErr, "kredit tidak cukup") || strings.Contains(lowErr, "not enough credits") ||
+				strings.Contains(lowErr, "insufficient credits") || strings.Contains(lowErr, "kredit habis") ||
+				strings.Contains(lowErr, "out of credits") {
 				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
 					a.Credits = 0
 					a.CreditsSynced = true
@@ -2341,6 +2391,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				fa.bm.CloseChromeOnly(acc.ID)
 				return GenerationResult{}, fmt.Errorf(`%w: %s`, ErrInsufficientCredits, pollState.ErrorBanner)
 			}
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), pollState.ErrorBanner),
+			})
 			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", pollState.ErrorBanner)
 		}
 
@@ -2353,6 +2407,34 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 		if pollState.FlowPct != "" || pollState.GeneratingCards > 0 {
 			sawRenderPct = true
+			if pollState.FlowPct != "" && pollState.FlowPct != lastSeenPct {
+				lastSeenPct = pollState.FlowPct
+				lastPctChangeAt = time.Now()
+			}
+		}
+
+		// Early stall/stuck detection:
+		// 1) No render started at all (video=0, done=0, gen=0, pct="") for >50s -> fail fast & switch account!
+		if !sawRenderPct && elapsed >= noProgressStallLimit &&
+			pollState.GeneratingCards == 0 &&
+			pollState.FlowPct == "" &&
+			pollState.PlayCards <= existingPlayCards &&
+			foundVideoSrc == "" &&
+			!pollState.AgentStillRunning {
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[FLOW] Render tidak berjalan setelah %d detik (gen=0, done=%d) — langsung switch ke akun lain...", int(elapsed.Seconds()), pollState.PlayCards),
+			})
+			return GenerationResult{}, fmt.Errorf("Render Flow macet/tidak dimulai setelah %d detik", int(elapsed.Seconds()))
+		}
+		// 2) Render started but percentage froze without moving for >105s -> fail fast & switch account!
+		if sawRenderPct && lastSeenPct != "" && time.Since(lastPctChangeAt) >= frozenPctStallLimit &&
+			pollState.PlayCards <= existingPlayCards && foundVideoSrc == "" {
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[FLOW] Render macet di %s selama %d detik — langsung switch ke akun lain...", lastSeenPct, int(time.Since(lastPctChangeAt).Seconds())),
+			})
+			return GenerationResult{}, fmt.Errorf("Render Flow macet di %s terlalu lama", lastSeenPct)
 		}
 
 		// Mark finished when:

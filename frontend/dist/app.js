@@ -21,7 +21,36 @@
   let currentView = 'home'; // 'home' | 'studio'
   let focusedSlot = null;
   let masterPromptTimer = null;
+  let promptEditing = false;
+  let promptModeInitialized = false;
   const overrideTimers = new Map();
+
+  function updatePromptToolbarUI() {
+    const mp = document.getElementById('masterPrompt');
+    const badge = document.getElementById('promptStatusBadge');
+    const btnEdit = document.getElementById('btnPromptEdit');
+    const btnSave = document.getElementById('btnPromptSave');
+    if (!mp) return;
+    mp.readOnly = !promptEditing;
+    if (badge) {
+      badge.textContent = promptEditing ? 'Mode Edit' : 'Tersimpan ✓';
+      badge.classList.toggle('editing', promptEditing);
+    }
+    if (btnEdit) btnEdit.disabled = promptEditing;
+    if (btnSave) btnSave.disabled = !promptEditing;
+  }
+
+  function syncMasterPromptPreviewToCards(val) {
+    for (const card of state.cards || []) {
+      if (!card.promptOverride || !card.promptOverride.trim()) {
+        const ta = document.querySelector(`.scene-card[data-slot="${card.slot}"] [data-role="card-prompt"]`);
+        if (ta && document.activeElement !== ta) {
+          ta.value = val;
+          ta.placeholder = val || 'Isi prompt di kolom atas...';
+        }
+      }
+    }
+  }
 
   function App() {
     return window.go.main.App;
@@ -204,22 +233,34 @@
       : 'Download: Manual';
 
     const mp = document.getElementById('masterPrompt');
-    if (document.activeElement !== mp) {
+    if (!promptModeInitialized) {
+      promptModeInitialized = true;
+      promptEditing = !(s.masterPrompt && s.masterPrompt.trim().length > 0);
+    }
+    if (!promptEditing && document.activeElement !== mp) {
       mp.value = s.masterPrompt || '';
     }
+    updatePromptToolbarUI();
 
-    const modelId = s.defaultModel || 'omniflash-1.1';
-    document.getElementById('selModel').value = modelId;
-    populateDurationDropdown(modelId, s.defaultDuration || 10);
-    document.getElementById('selRatio').value = s.defaultAspectRatio || '9:16';
-    const selRes = document.getElementById('selResolution');
-    if (selRes) selRes.value = s.defaultResolution || '720p';
+    const modelId = s.defaultModel || 'omniflash-1.2';
+    const preset = getPreset(modelId);
+    const selModel = document.getElementById('selModel');
+    if (selModel) selModel.value = preset ? preset.id : modelId;
 
-    const inpCr = document.getElementById('inpCredits');
-    if (document.activeElement !== inpCr) {
-      inpCr.value = String(s.defaultCreditsCost || 15);
-    }
-    document.getElementById('renderSummaryBadge').textContent = `${s.defaultCreditsCost || 15} kredit / video`;
+    const dur = preset?.defaultDuration || s.defaultDuration || 10;
+    const ratio = preset?.defaultAspectRatio || s.defaultAspectRatio || '9:16';
+    const res = preset?.defaultResolution || s.defaultResolution || '720p';
+    const cr = preset?.defaultCredits || s.defaultCreditsCost || 30;
+
+    const elRatio = document.getElementById('specRatio');
+    if (elRatio) elRatio.textContent = ratio === '9:16' ? 'Portrait (9:16)' : ratio;
+    const elDur = document.getElementById('specDuration');
+    if (elDur) elDur.textContent = `${dur} detik`;
+    const elRes = document.getElementById('specResolution');
+    if (elRes) elRes.textContent = res;
+    const elOut = document.getElementById('specOutput');
+    if (elOut) elOut.textContent = 'Output x1';
+    document.getElementById('renderSummaryBadge').textContent = `${cr} kredit / video`;
   }
 
   async function patchSettings(patch) {
@@ -372,7 +413,7 @@
 
         <div class="detected-prompt">
           <div class="detected-prompt-label" data-role="prompt-label">
-            ${isOverridden ? 'Prompt khusus kartu ini' : 'Prompt terdeteksi'}
+            ${isOverridden ? 'Prompt khusus kartu ini' : 'Ditarik dari Prompt Utama'}
           </div>
           <textarea
             rows="2"
@@ -400,6 +441,9 @@
           <button type="button" class="btn btn-ghost" data-card-act="preview" data-slot="${card.slot}" ${isDone && card.videoUrl ? '' : 'disabled'}>Preview</button>
           <button type="button" class="btn ${card.downloaded ? 'btn-success' : 'btn-ghost'}" data-card-act="download" data-slot="${card.slot}" ${isDone ? '' : 'disabled'}>
             ${card.downloaded ? 'Saved' : 'Download'}
+          </button>
+          <button type="button" class="btn btn-ghost btn-icon" data-card-act="open-folder" data-slot="${card.slot}" title="Buka folder video tersimpan">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           </button>
         </div>
       </article>
@@ -439,7 +483,7 @@
       // Detected prompt sync
       const isOverridden = Boolean(card.promptOverride && card.promptOverride.trim());
       const pLbl = el.querySelector('[data-role="prompt-label"]');
-      pLbl.textContent = isOverridden ? 'Prompt khusus kartu ini' : 'Prompt terdeteksi';
+      pLbl.textContent = isOverridden ? 'Prompt khusus kartu ini' : 'Ditarik dari Prompt Utama';
       const ta = el.querySelector('[data-role="card-prompt"]');
       if (document.activeElement !== ta) {
         ta.placeholder = masterText || 'Isi prompt di kolom atas...';
@@ -474,6 +518,9 @@
         <button type="button" class="btn btn-ghost" data-card-act="preview" data-slot="${card.slot}" ${isDone && card.videoUrl ? '' : 'disabled'}>Preview</button>
         <button type="button" class="btn ${card.downloaded ? 'btn-success' : 'btn-ghost'}" data-card-act="download" data-slot="${card.slot}" ${isDone ? '' : 'disabled'}>
           ${card.downloaded ? 'Saved' : 'Download'}
+        </button>
+        <button type="button" class="btn btn-ghost btn-icon" data-card-act="open-folder" data-slot="${card.slot}" title="Buka folder video tersimpan">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </button>`;
     }
   }
@@ -604,6 +651,7 @@
         btn.textContent = 'Sync Semua';
       }
     });
+    document.getElementById('btnHomeOpenFolder')?.addEventListener('click', () => App().OpenDownloadsFolder());
     document.getElementById('btnHomeSettings').addEventListener('click', openSettingsModal);
     document.getElementById('btnStudioSettings').addEventListener('click', openSettingsModal);
 
@@ -710,49 +758,62 @@
       patchSettings({ autoDownload: e.target.checked });
     });
 
-    // Master Prompt -> auto-syncs to all 5 cards!
-    document.getElementById('masterPrompt').addEventListener('input', (e) => {
+    // Master Prompt toolbar: Tulis, Edit, Simpan -> auto-syncs to all 5 cards!
+    const masterPromptEl = document.getElementById('masterPrompt');
+    document.getElementById('btnPromptWrite')?.addEventListener('click', () => {
+      promptEditing = true;
+      promptModeInitialized = true;
+      masterPromptEl.value = '';
+      updatePromptToolbarUI();
+      masterPromptEl.focus();
+      toast('Mode Tulis aktif — ketik atau paste prompt baru lalu klik Simpan.');
+    });
+
+    document.getElementById('btnPromptEdit')?.addEventListener('click', () => {
+      promptEditing = true;
+      promptModeInitialized = true;
+      updatePromptToolbarUI();
+      masterPromptEl.focus();
+      masterPromptEl.setSelectionRange(masterPromptEl.value.length, masterPromptEl.value.length);
+    });
+
+    document.getElementById('btnPromptSave')?.addEventListener('click', async () => {
+      const val = masterPromptEl.value;
+      clearTimeout(masterPromptTimer);
+      promptEditing = false;
+      promptModeInitialized = true;
+      state.settings.masterPrompt = val;
+      syncMasterPromptPreviewToCards(val);
+      updatePromptToolbarUI();
+      try {
+        await patchSettings({ masterPrompt: val });
+        toast('Prompt disimpan & ditarik ke semua 5 kartu!', 'success');
+      } catch (err) {
+        toast(errMsg(err), 'error');
+      }
+    });
+
+    masterPromptEl.addEventListener('input', (e) => {
       const val = e.target.value;
       state.settings.masterPrompt = val;
-      // Instant UI preview across non-overridden cards
-      for (const card of state.cards) {
-        if (!card.promptOverride || !card.promptOverride.trim()) {
-          const ta = document.querySelector(`.scene-card[data-slot="${card.slot}"] [data-role="card-prompt"]`);
-          if (ta && document.activeElement !== ta) {
-            ta.value = val;
-            ta.placeholder = val || 'Isi prompt di kolom atas...';
-          }
-        }
-      }
+      syncMasterPromptPreviewToCards(val);
       clearTimeout(masterPromptTimer);
       masterPromptTimer = setTimeout(() => {
         patchSettings({ masterPrompt: val });
-      }, 280);
+      }, 450);
     });
 
-    // Render dropdowns (follow Google Flow model -> duration -> credits)
-    document.getElementById('selModel').addEventListener('change', (e) => {
+    // Render dropdown (only 2 Flow presets: Omni 1.2 Flash & Veo 3.1 - Lite with locked specs!)
+    document.getElementById('selModel')?.addEventListener('change', (e) => {
       const model = e.target.value;
       const preset = getPreset(model);
-      const dur = preset?.defaultDuration || 10;
-      const cr = lookupCreditsFor(model, dur);
-      populateDurationDropdown(model, dur);
-      patchSettings({ defaultModel: model, defaultDuration: dur, defaultCreditsCost: cr });
-    });
-
-    document.getElementById('selDuration').addEventListener('change', (e) => {
-      const dur = Number(e.target.value);
-      const model = document.getElementById('selModel').value;
-      const cr = lookupCreditsFor(model, dur);
-      patchSettings({ defaultDuration: dur, defaultCreditsCost: cr });
-    });
-
-    document.getElementById('selRatio').addEventListener('change', (e) => {
-      patchSettings({ defaultAspectRatio: e.target.value });
-    });
-
-    document.getElementById('selResolution').addEventListener('change', (e) => {
-      patchSettings({ defaultResolution: e.target.value });
+      patchSettings({
+        defaultModel: preset ? preset.id : model,
+        defaultDuration: preset?.defaultDuration || 10,
+        defaultCreditsCost: preset?.defaultCredits || 30,
+        defaultAspectRatio: preset?.defaultAspectRatio || '9:16',
+        defaultResolution: preset?.defaultResolution || '720p'
+      });
     });
 
     document.getElementById('btnPreviewFolder').addEventListener('click', () => App().OpenDownloadsFolder());
@@ -764,11 +825,6 @@
       } catch (err) {
         toast(errMsg(err), 'error');
       }
-    });
-
-    document.getElementById('inpCredits').addEventListener('change', (e) => {
-      const cr = Math.max(1, Number(e.target.value) || 15);
-      patchSettings({ defaultCreditsCost: cr });
     });
 
     // Queue actions
@@ -869,6 +925,12 @@
           } else if (act === 'download') {
             const p = await App().DownloadCard(slot);
             toast(`Tersimpan: ${p}`, 'success');
+          } else if (act === 'open-folder') {
+            if (typeof App().OpenCardFolder === 'function') {
+              await App().OpenCardFolder(slot);
+            } else {
+              await App().OpenDownloadsFolder();
+            }
           }
         } catch (err) {
           toast(errMsg(err), 'error');

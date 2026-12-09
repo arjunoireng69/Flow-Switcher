@@ -29,8 +29,7 @@ import (
 var (
 	ErrInsufficientCredits = errors.New("kredit Google Flow tidak cukup")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
-	multiSpaceRe       = regexp.MustCompile(`\s+`)
-	leadingSeqRe       = regexp.MustCompile(`^(\d+)[\s._-]`)
+	multiSpaceRe           = regexp.MustCompile(`\s+`)
 )
 
 func sanitizeVideoTitle(s string) string {
@@ -43,31 +42,9 @@ func sanitizeVideoTitle(s string) string {
 	return s
 }
 
-func nextDownloadSequence(downloadDir string) int {
-	entries, err := os.ReadDir(downloadDir)
-	if err != nil {
-		return 1
-	}
-	maxSeq := 0
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		m := leadingSeqRe.FindStringSubmatch(e.Name())
-		if len(m) >= 2 {
-			var n int
-			if _, err := fmt.Sscanf(m[1], "%d", &n); err == nil && n > maxSeq {
-				maxSeq = n
-			}
-		}
-	}
-	return maxSeq + 1
-}
-
-// BuildOutputFilename creates an auto-numbered filename in download order:
-// "01 <nama video>.mp4", "02 <nama video>.mp4", "03 <nama video>.mp4", ...
+// BuildOutputFilename creates a clean filename without leading 01/02 numbers
+// so the user can rename files manually later. Avoids overwriting if the exact file already exists.
 func BuildOutputFilename(downloadDir string, card Card) string {
-	seq := nextDownloadSequence(downloadDir)
 	title := ""
 
 	// Prefer meaningful image filename if user dropped/picked a named file (skip generic paste_*.png)
@@ -84,7 +61,19 @@ func BuildOutputFilename(downloadDir string, card Card) string {
 	if title == "" {
 		title = fmt.Sprintf("Flow Video Kartu %d", card.Slot)
 	}
-	return fmt.Sprintf("%02d %s.mp4", seq, title)
+
+	candidate := title + ".mp4"
+	if downloadDir != "" {
+		if _, err := os.Stat(filepath.Join(downloadDir, candidate)); err == nil {
+			for n := 2; n < 1000; n++ {
+				alt := fmt.Sprintf("%s (%d).mp4", title, n)
+				if _, errAlt := os.Stat(filepath.Join(downloadDir, alt)); os.IsNotExist(errAlt) {
+					return alt
+				}
+			}
+		}
+	}
+	return candidate
 }
 
 func createDemoVideoFile(targetPath string, card Card) error {
@@ -688,8 +677,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(defVidBtn.X, defVidBtn.Y))
 				_ = sleepCtx(ctx, 700*time.Millisecond)
 
-				// Inside "Default video": choose Model (Omni 1.1 Flash -> auto-fallback Omni 1.2 Flash), Ratio (9:16), Duration (10 dtk), Output (1)!
-				durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration), "10 dtk", "10s"}
+				// Inside "Default video" (SS 2): directly click Model radio ("Omni 1.2 Flash" or "Veo 3.1 - Lite"),
+				// Rasio aspek ("9:16"), and Jumlah output ("x1")!
+				durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration)}
 				durJSON, _ := json.Marshal(durTokens)
 				ratioTokens := []string{card.AspectRatio}
 				switch card.AspectRatio {
@@ -702,81 +692,48 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				}
 				ratioTokJSON, _ := json.Marshal(ratioTokens)
 
-				var pickedModelDropdown string
-				// Step 1 inside "Default video": open model dropdown first (if combobox/select button exists) and pick target model
-				// (Omni 1.1 Flash, or automatic fallback to Omni 1.2 Flash 10s = 30 credits!)
-				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-					const rightPaneEls = Array.from(document.querySelectorAll('button, [role="combobox"], [role="listbox"]')).filter(el => {
-						const r = el.getBoundingClientRect();
-						return r.width > 80 && r.height > 20 && r.left > window.innerWidth * 0.45 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-					});
-					const combo = rightPaneEls.find(el => {
-						const t = (el.innerText || '').toLowerCase();
-						return t.includes('omni') || t.includes('veo') || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox';
-					});
-					if (combo) { combo.click(); return true; }
-					return false;
-				})()`, nil))
-				_ = sleepCtx(ctx, 400*time.Millisecond)
-				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-					const cands = %s.map(s => s.toLowerCase());
-					const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button')).filter(el => {
-						const r = el.getBoundingClientRect();
-						return r.width > 70 && r.height > 18 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-					});
-					for (const c of cands) {
-						const hit = opts.find(el => {
-							const t = (el.innerText || '').trim().toLowerCase();
-							return t.length < 70 && t.includes(c);
-						});
-						if (hit) { hit.click(); return (hit.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 35); }
-					}
-					return '';
-				})()`, string(modelJSON)), &pickedModelDropdown))
-				_ = sleepCtx(ctx, 350*time.Millisecond)
-
 				var chosenVideoCfg string
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-					const rightPaneEls = () => Array.from(document.querySelectorAll('button, [role="radio"], [role="option"], [role="tab"], [role="menuitem"], li')).filter(el => {
+					const rightPaneEls = () => Array.from(document.querySelectorAll('button, [role="radio"], [role="option"], [role="tab"], [role="menuitem"], label, li, div')).filter(el => {
 						const r = el.getBoundingClientRect();
-						return r.width > 18 && r.height > 16 && r.left > window.innerWidth * 0.45 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+						if (r.width < 18 || r.height < 16 || r.height > 78 || r.left < window.innerWidth * 0.45) return false;
+						if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+						if (el.children.length > 6) return false;
+						return true;
 					});
-					const clickFirst = (needles, exactFirst = true) => {
+					const clickBest = (needles, exactFirst = true) => {
 						const els = rightPaneEls();
+						// Sort tightest (smallest area) first so we click the exact radio/pill row
+						els.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
 						for (const n of needles) {
 							const low = n.toLowerCase();
 							if (exactFirst) {
-								const ex = els.find(el => (el.innerText || '').trim().toLowerCase() === low);
-								if (ex) { ex.click(); return (ex.innerText || '').trim(); }
+								const ex = els.find(el => (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === low);
+								if (ex) { ex.click(); return (ex.innerText || '').trim().replace(/\s+/g, ' '); }
 							}
 							const part = els.find(el => {
-								const t = (el.innerText || '').trim().toLowerCase();
-								return t.length < 55 && t.includes(low);
+								const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+								return t.length > 0 && t.length < 48 && t.includes(low);
 							});
-							if (part) { part.click(); return (part.innerText || '').trim(); }
+							if (part) { part.click(); return (part.innerText || '').trim().replace(/\s+/g, ' '); }
 						}
 						return '';
 					};
 					const res = [];
-					// 2. Ratio (e.g. 9:16)
-					const pickedRatio = clickFirst(%s, true);
+					// 1. Model radio: Omni 1.2 Flash or Veo 3.1 - Lite
+					const pickedModel = clickBest(%s, false);
+					if (pickedModel) res.push(pickedModel);
+					// 2. Rasio aspek: 9:16
+					const pickedRatio = clickBest(%s, false);
 					if (pickedRatio) res.push(pickedRatio);
-					// 3. Duration (e.g. 10 dtk / 10s)
-					const pickedDur = clickFirst(%s, true);
+					// 3. Optional duration if shown
+					const pickedDur = clickBest(%s, true);
 					if (pickedDur) res.push(pickedDur);
-					// 4. Output count = 1 (x1 / 1)
-					const pickedOut = clickFirst(['1', 'x1', '1 output'], true);
+					// 4. Jumlah output: x1
+					const pickedOut = clickBest(['x1', '1', '1 output'], true);
 					if (pickedOut) res.push('output:' + pickedOut);
 					return res.join(' | ');
-				})()`, string(ratioTokJSON), string(durJSON)), &chosenVideoCfg))
-
-				if pickedModelDropdown != "" {
-					if chosenVideoCfg != "" {
-						chosenVideoCfg = pickedModelDropdown + " | " + chosenVideoCfg
-					} else {
-						chosenVideoCfg = pickedModelDropdown
-					}
-				}
+				})()`, string(modelJSON), string(ratioTokJSON), string(durJSON)), &chosenVideoCfg))
 
 				if chosenVideoCfg != "" {
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Default video diset: %s", chosenVideoCfg)})
@@ -813,9 +770,13 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		if _, err := os.Stat(card.ImagePath); err == nil {
 			onProgress(30, fmt.Sprintf("Upload gambar Kartu #%d (%s)...", card.Slot, card.ImageName))
 
-			// Snapshot existing <img> count before upload so we can verify image actually loaded!
-			var beforeImgCount int
-			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`Array.from(document.querySelectorAll('img')).filter(i => { const r = i.getBoundingClientRect(); return r.width > 24 && r.height > 24; }).length`, &beforeImgCount))
+			// Snapshot existing loaded <img> URLs before upload so we can accurately detect when the NEW image finishes 100%!
+			var beforeImgSrcs []string
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`Array.from(document.querySelectorAll('img')).filter(i => {
+				const r = i.getBoundingClientRect();
+				return r.width > 18 && r.height > 18 && i.complete && i.naturalWidth > 0;
+			}).map(i => i.currentSrc || i.src || '').filter(Boolean)`, &beforeImgSrcs))
+			beforeImgSrcsJSON, _ := json.Marshal(beforeImgSrcs)
 
 			// Enable CDP FileChooser interception (handles React's detached in-memory <input type="file">!)
 			var chooserMu sync.Mutex
@@ -976,60 +937,98 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] File gambar terpilih, menunggu Flow selesai memuat gambar..."})
 			}
 
-			// WAIT until Flow finishes uploading the image 100% (up to 35s!) before typing/submitting prompt!
-			// While Flow shows e.g. "47%" on the blurred card, the submit arrow (→) stays dimmed/disabled!
-			onProgress(42, "Menunggu Flow selesai memuat gambar...")
+			// STRICTLY WAIT until Flow finishes uploading the image 100% (up to 90s!) before typing/submitting prompt!
+			// While Flow shows e.g. "47%" on the blurred card or a blurred placeholder in the composer,
+			// we NEVER proceed until 0%..99% finishes AND the new sharp <img> is 100% loaded & stable!
+			onProgress(42, "Menunggu upload gambar ke Flow sampai 100%...")
 			imgReady := false
 			lastUploadPct := ""
-			imgDeadline := time.Now().Add(35 * time.Second)
+			stableReadyTicks := 0
+			lastDiagUploadAt := time.Now()
+			imgDeadline := time.Now().Add(90 * time.Second)
 			for time.Now().Before(imgDeadline) {
 				if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
 					return GenerationResult{}, err
 				}
 				var imgState struct {
 					ComposerImgLoaded bool   `json:"composerImgLoaded"`
-					TotalLoadedImgs   int    `json:"totalLoadedImgs"`
+					HasNewLoadedImg   bool   `json:"hasNewLoadedImg"`
+					ComposerHasChip   bool   `json:"composerHasChip"`
 					UploadPct         string `json:"uploadPct"`
 					Uploading         bool   `json:"uploading"`
 				}
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
 					%s
 					%s
-					const box = findFlowComposerBox();
+					const beforeSet = new Set(%s);
 					const isLoadedImg = (i) => {
 						const r = i.getBoundingClientRect();
+						const src = i.currentSrc || i.src || '';
+						if (!src || src.includes('googleusercontent.com/a/')) return false;
 						return r.width > 18 && r.height > 18 && i.complete && i.naturalWidth > 0;
 					};
-					const composerImgs = box ? Array.from(box.querySelectorAll('img')).filter(isLoadedImg) : [];
+					// Walk up generously from promptEl/box so we ALWAYS include the attached image chip above the input!
+					let compScope = findFlowComposerBox();
+					const pEl = findMainPromptInput(%q);
+					if (pEl) {
+						let cur = pEl.parentElement;
+						for (let i = 0; i < 6 && cur; i++) {
+							const r = cur.getBoundingClientRect();
+							if (r.width > 180 && r.height < window.innerHeight * 0.85 && cur.querySelector('img')) {
+								compScope = cur;
+								break;
+							}
+							cur = cur.parentElement;
+						}
+					}
+					const composerImgs = compScope ? Array.from(compScope.querySelectorAll('img')).filter(isLoadedImg) : [];
 					const composerImgLoaded = composerImgs.length > 0;
-					const totalLoadedImgs = Array.from(document.querySelectorAll('img')).filter(isLoadedImg).length;
+					const allLoadedImgs = Array.from(document.querySelectorAll('img')).filter(isLoadedImg);
+					const hasNewLoadedImg = allLoadedImgs.some(i => !beforeSet.has(i.currentSrc || i.src || ''));
+					// Check if composer has an attachment close button (×) indicating an image slot was created
+					const composerHasChip = Boolean(compScope && Array.from(compScope.querySelectorAll('button, [role="button"]')).some(b => {
+						const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
+						return t === 'close' || t === '×' || t.includes('hapus') || t.includes('remove');
+					}));
+
 					const bodyText = document.body ? document.body.innerText : '';
 					const low = bodyText.toLowerCase();
-					const pctMatch = bodyText.match(/\b(\d{1,3})%/);
-					const uploadPct = pctMatch ? pctMatch[1] + '%' : '';
-					const uploading = Boolean(uploadPct) ||
-						Boolean(box && box.querySelector('[role="progressbar"], .spinner, svg.animate-spin')) ||
+					// Look for upload percentage badge (0..99 or 100 percent) on the canvas/cards
+					const pctMatch = bodyText.match(/\b(\d{1,3})%%/);
+					const uploadPct = pctMatch ? pctMatch[1] + '%%' : '';
+					const hasActivePct = Boolean(pctMatch && parseInt(pctMatch[1], 10) < 100);
+					const hasSpinner = Boolean(document.querySelector('[role="progressbar"], .spinner, svg.animate-spin')) ||
 						low.includes('mengunggah') || low.includes('uploading');
-					return { composerImgLoaded, totalLoadedImgs, uploadPct, uploading };
-				})()`, smartDomHelperJS, pickMainComposerJS), &imgState))
+					// Still uploading if active <100 percent badge, spinner, OR attachment chip exists without loaded sharp <img> yet
+					const uploading = hasActivePct || hasSpinner || (composerHasChip && !composerImgLoaded && !hasNewLoadedImg);
+					return { composerImgLoaded, hasNewLoadedImg, composerHasChip, uploadPct, uploading };
+				})()`, smartDomHelperJS, pickMainComposerJS, string(beforeImgSrcsJSON), sel.PromptInput), &imgState))
 
 				if imgState.UploadPct != "" && imgState.UploadPct != lastUploadPct {
 					lastUploadPct = imgState.UploadPct
 					onProgress(46, fmt.Sprintf("Upload gambar ke Flow %s...", imgState.UploadPct))
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Upload gambar Kartu #%d: %s...", card.Slot, imgState.UploadPct)})
+				} else if time.Since(lastDiagUploadAt) >= 10*time.Second {
+					lastDiagUploadAt = time.Now()
+					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Menunggu upload gambar 100%% (pct=%q, composerImg=%v, newImg=%v, uploading=%v)...", imgState.UploadPct, imgState.ComposerImgLoaded, imgState.HasNewLoadedImg, imgState.Uploading)})
 				}
 
-				if (imgState.ComposerImgLoaded || imgState.TotalLoadedImgs > beforeImgCount) && !imgState.Uploading {
-					imgReady = true
-					break
+				if (imgState.ComposerImgLoaded || imgState.HasNewLoadedImg) && !imgState.Uploading {
+					stableReadyTicks++
+					// Require 2 consecutive clean checks (~1.6s) at 100% so Flow finishes unlocking the submit arrow
+					if stableReadyTicks >= 2 {
+						imgReady = true
+						break
+					}
+				} else {
+					stableReadyTicks = 0
 				}
 			}
-			if imgReady {
-				fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[FLOW] Gambar Kartu #%d selesai diupload 100%%!", card.Slot)})
-				_ = sleepCtx(ctx, 800*time.Millisecond)
-			} else {
-				fa.emit("log", LogEntry{Level: "warn", Message: "[FLOW] Upload gambar belum 100%% setelah 35d, tetap lanjut tulis prompt..."})
+			if !imgReady {
+				return GenerationResult{}, fmt.Errorf("Upload gambar Kartu #%d ke Google Flow belum mencapai 100%% setelah 90 detik. Cek koneksi lalu coba lagi.", card.Slot)
 			}
+			fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[FLOW] Gambar Kartu #%d selesai diupload 100%%!", card.Slot)})
+			_ = sleepCtx(ctx, 600*time.Millisecond)
 		}
 	}
 
@@ -1470,21 +1469,34 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		pollInterval = 2000 * time.Millisecond
 	}
 
-	// Count ONLY finished video cards in the main media grid (<video> or Material "play_circle*" outside the right-side Agent chat).
-	// NEVER match "play_arrow" or Agent chat tool badges (which appear at ~19s while Flow is still starting!).
+	// Count finished video cards in the main media grid (<video> or "play_circle*" cards WITHOUT a "%" progress badge).
+	// Note: Flow renders video thumbnails via canvas/background-image/sibling layers (not always nested <img>),
+	// so we distinguish generating vs finished strictly by presence/absence of a "%" render badge!
 	const countPlayIconsJS = `(() => {
-		const isMainGrid = (r) => r.width > 0 && r.height > 0 && r.top > 50 && r.left < window.innerWidth * 0.68;
-		const vids = Array.from(document.querySelectorAll('video')).filter(v => {
+		const counted = new Set();
+		for (const v of Array.from(document.querySelectorAll('video'))) {
 			const r = v.getBoundingClientRect();
-			return r.width > 80 && r.height > 80 && r.top > 50;
-		}).length;
-		const playEls = Array.from(document.querySelectorAll('*')).filter(el => {
-			if (el.children.length > 0) return false;
+			if (r.width > 80 && r.height > 80 && r.top > 50 && r.left < window.innerWidth * 0.68) {
+				counted.add(v);
+			}
+		}
+		for (const el of Array.from(document.querySelectorAll('*'))) {
+			if (el.children.length > 0) continue;
 			const t = (el.textContent || '').trim().toLowerCase();
-			if (t !== 'play_circle' && t !== 'play_circle_outline' && t !== 'play_circle_filled') return false;
-			return isMainGrid(el.getBoundingClientRect());
-		}).length;
-		return vids + playEls;
+			if (t !== 'play_circle' && t !== 'play_circle_outline' && t !== 'play_circle_filled') continue;
+			const r0 = el.getBoundingClientRect();
+			if (r0.width <= 0 || r0.height <= 0 || r0.top < 50 || r0.left >= window.innerWidth * 0.68) continue;
+			let cur = el.parentElement;
+			for (let i = 0; i < 7 && cur; i++) {
+				const r = cur.getBoundingClientRect();
+				if (r.width >= 100 && r.height >= 100 && r.width <= 720 && r.height <= 800) {
+					if (!/\b\d{1,3}%/.test(cur.innerText || '')) counted.add(cur);
+					break;
+				}
+				cur = cur.parentElement;
+			}
+		}
+		return counted.size;
 	})()`
 
 	var existingPlayCards int
@@ -1500,6 +1512,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	lastClickedApprovalAt := time.Time{}
 	autoReplyCount := 0
 	lastAutoReplyAt := time.Time{}
+	stableDoneTicks := 0
+	sawRenderPct := false
 
 	for time.Since(start) < maxWait {
 		if err := sleepCtx(ctx, pollInterval); err != nil {
@@ -1647,13 +1661,15 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		netVidMu.Unlock()
 
 		var pollState struct {
-			Videos            []string `json:"videos"`
-			PlayCards         int      `json:"playCards"`
-			DlBtnCount        int      `json:"dlBtnCount"`
-			ThumbUpCount      int      `json:"thumbUpCount"`
-			FlowPct           string   `json:"flowPct"`
-			AgentStillRunning bool     `json:"agentStillRunning"`
-			ErrorBanner       string   `json:"errorBanner"`
+			Videos             []string `json:"videos"`
+			PlayCards          int      `json:"playCards"`
+			GeneratingCards    int      `json:"generatingCards"`
+			DlBtnCount         int      `json:"dlBtnCount"`
+			ThumbUpCount       int      `json:"thumbUpCount"`
+			FlowPct            string   `json:"flowPct"`
+			AgentStillRunning  bool     `json:"agentStillRunning"`
+			AgentStartedRender bool     `json:"agentStartedRender"`
+			ErrorBanner        string   `json:"errorBanner"`
 		}
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
 			const videos = Array.from(document.querySelectorAll('video'))
@@ -1661,19 +1677,47 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				.map(v => v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '')
 				.filter(Boolean);
 			const bodyText = document.body ? document.body.innerText : '';
+			const lowBody = bodyText.toLowerCase();
 			const thumbUpCount = (bodyText.match(/\bthumb_up\b/gi) || []).length;
-			const tailText = bodyText.slice(Math.max(0, bodyText.length - 260));
-			const hasAgentPanel = bodyText.includes('Sesi tanpa judul') || bodyText.includes('Untitled session');
-			const agentStillRunning = hasAgentPanel && (tailText.includes('Hentikan') || /\bstop\b/i.test(tailText));
-			// Only count finished "play_circle*" icons inside the main media grid (left of right-side agent chat!)
-			const playEls = Array.from(document.querySelectorAll('*')).filter(el => {
-				if (el.children.length > 0) return false;
+			const tailText = bodyText.slice(Math.max(0, bodyText.length - 360));
+			const lowTail = tailText.toLowerCase();
+			const agentStillRunning = tailText.includes('Hentikan') || /\bstop\b/i.test(tailText.slice(Math.max(0, tailText.length - 180)));
+			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') || lowTail.includes('sedang membuat') || lowTail.includes('generating your');
+
+			// Inspect every play_circle card in the main media grid:
+			// distinguish FINISHED cards (sharp <img>/<video>, no %) vs GENERATING cards (blurred grey box / shows 0%..99%)!
+			const finishedSet = new Set();
+			const generatingSet = new Set();
+			for (const v of Array.from(document.querySelectorAll('video'))) {
+				const r = v.getBoundingClientRect();
+				if (r.width > 80 && r.height > 80 && r.top > 50 && r.left < window.innerWidth * 0.68) {
+					finishedSet.add(v);
+				}
+			}
+			for (const el of Array.from(document.querySelectorAll('*'))) {
+				if (el.children.length > 0) continue;
 				const t = (el.textContent || '').trim().toLowerCase();
-				if (t !== 'play_circle' && t !== 'play_circle_outline' && t !== 'play_circle_filled') return false;
-				const r = el.getBoundingClientRect();
-				return r.width > 0 && r.height > 0 && r.top > 50 && r.left < window.innerWidth * 0.68;
-			}).length;
-			const playCards = videos.length + playEls;
+				if (t !== 'play_circle' && t !== 'play_circle_outline' && t !== 'play_circle_filled') continue;
+				const r0 = el.getBoundingClientRect();
+				if (r0.width <= 0 || r0.height <= 0 || r0.top < 50 || r0.left >= window.innerWidth * 0.68) continue;
+				let cur = el.parentElement;
+				for (let i = 0; i < 7 && cur; i++) {
+					const r = cur.getBoundingClientRect();
+					if (r.width >= 100 && r.height >= 100 && r.width <= 720 && r.height <= 800) {
+						const cardTxt = cur.innerText || '';
+						const hasPct = /\b\d{1,3}%/.test(cardTxt);
+						if (!hasPct) {
+							finishedSet.add(cur);
+						} else {
+							generatingSet.add(cur);
+						}
+						break;
+					}
+					cur = cur.parentElement;
+				}
+			}
+			const playCards = finishedSet.size;
+			const generatingCards = generatingSet.size;
 			const dlBtnCount = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => {
 				const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
 				return t.includes('download') || t.includes('unduh');
@@ -1694,15 +1738,19 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					break;
 				}
 			}
-			return { videos, playCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, errorBanner };
+			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, errorBanner };
 		})()`, &pollState))
 
 		// If Mode B Flow Agent stopped to ask a clarifying question or waits after a radio option is checked
 		// instead of rendering video, automatically reply to confirm & start generation immediately (up to 3x)!
+		// NEVER auto-reply if Flow already started generating a video card on the left!
 		if autoReplyCount < 3 && elapsed >= 6*time.Second &&
 			(lastAutoReplyAt.IsZero() || time.Since(lastAutoReplyAt) >= 12*time.Second) &&
 			pollState.ThumbUpCount > existingThumbCount &&
 			pollState.FlowPct == "" &&
+			pollState.GeneratingCards == 0 &&
+			!pollState.AgentStartedRender &&
+			!pollState.AgentStillRunning &&
 			pollState.PlayCards <= existingPlayCards &&
 			foundVideoSrc == "" {
 			autoReplyCount++
@@ -1712,13 +1760,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				Level:   "warn",
 				Message: fmt.Sprintf("[FLOW] Agen Flow menunggu konfirmasi (%d/3) → mengirim instruksi otomatis untuk langsung buat video...", autoReplyCount),
 			})
-			modelDirective := "Omni 1.1 Flash (or Omni 1.2 Flash if Omni 1.1 Flash is unavailable)"
-			if card.Model == "omniflash-1.2" {
-				modelDirective = "Omni 1.2 Flash (10s, 30 credits)"
-			} else if len(modelMatches) > 0 && card.Model != "omniflash-1.1" {
-				modelDirective = modelMatches[0]
-			}
-			followUp := fmt.Sprintf("Yes, proceed using %s, %d seconds, %s aspect ratio, 1 output, based on the uploaded product image. Generate the video immediately without asking further questions.", modelDirective, card.Duration, card.AspectRatio)
+			preset := PresetByID(card.Model)
+			followUp := fmt.Sprintf("Yes, proceed using %s (%ds, %s, %s, 1 output, %d credits) based on the uploaded product image. Generate the video immediately without asking further questions.", preset.Label, preset.DefaultDuration, preset.DefaultAspectRatio, preset.DefaultResolution, preset.DefaultCredits)
 			var fPos struct {
 				Found bool    `json:"found"`
 				X     float64 `json:"x"`
@@ -1780,17 +1823,33 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 		}
 
-		// Only mark finished when:
+		if pollState.FlowPct != "" || pollState.GeneratingCards > 0 {
+			sawRenderPct = true
+		}
+
+		// Mark finished when:
 		// 1) A real new MP4 URL was captured, OR
-		// 2) A real new main-grid "play_circle" video card appeared AND no active % render is running AND Agent is NOT still running ("stop"/"Hentikan")!
-		if pollState.PlayCards > existingPlayCards && pollState.FlowPct == "" && !pollState.AgentStillRunning && elapsed >= 15*time.Second {
-			hasNewVideoCard = true
+		// 2) A new main-grid video card has NO "%" badge (generatingCards == 0, flowPct == "", !agentStillRunning),
+		//    confirmed for 2 consecutive polls AFTER either watching render "%" finish (sawRenderPct) OR >= 32s elapsed!
+		readyByCard := pollState.PlayCards > existingPlayCards &&
+			pollState.GeneratingCards == 0 &&
+			pollState.FlowPct == "" &&
+			!pollState.AgentStillRunning &&
+			(sawRenderPct || elapsed >= 32*time.Second)
+
+		if readyByCard {
+			stableDoneTicks++
+			if stableDoneTicks >= 2 {
+				hasNewVideoCard = true
+			}
+		} else {
+			stableDoneTicks = 0
 		}
 
 		if foundVideoSrc != "" || hasNewVideoCard {
 			fa.emit("log", LogEntry{
 				Level:   "success",
-				Message: fmt.Sprintf("[FLOW] Video selesai dirender dalam %d detik! (play=%d->%d, busy=%v) Menyiapkan download...", int(elapsed.Seconds()), existingPlayCards, pollState.PlayCards, pollState.AgentStillRunning),
+				Message: fmt.Sprintf("[FLOW] Video selesai dirender dalam %d detik! (done=%d->%d, gen=%d) Menyiapkan download...", int(elapsed.Seconds()), existingPlayCards, pollState.PlayCards, pollState.GeneratingCards),
 			})
 			// Brief settle so the rendered video card finishes mounting its context menu
 			_ = sleepCtx(ctx, 2000*time.Millisecond)
@@ -1816,7 +1875,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			})()`, &chatTail))
 			fa.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf("[FLOW] Cek (%ds) video=%d play=%d | Layar Flow: %s", int(elapsed.Seconds()), len(pollState.Videos), pollState.PlayCards, chatTail),
+				Message: fmt.Sprintf("[FLOW] Cek (%ds) video=%d done=%d gen=%d | Layar Flow: %s", int(elapsed.Seconds()), len(pollState.Videos), pollState.PlayCards, pollState.GeneratingCards, chatTail),
 			})
 		}
 	}
@@ -1959,6 +2018,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 			qualCandidates := []string{quality}
 			switch strings.ToLower(quality) {
+			case "360p":
+				qualCandidates = append(qualCandidates, "360p", "ukuran asli", "original size", "720p")
 			case "720p":
 				qualCandidates = append(qualCandidates, "720p", "ukuran asli", "original size")
 			case "1080p":

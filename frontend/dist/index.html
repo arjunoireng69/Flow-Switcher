@@ -20,6 +20,10 @@
           <button class="seg-btn" data-mode="demo">Demo</button>
         </div>
         <button class="btn btn-ghost" id="btnSyncAll" title="Baca kredit & tanggal reset semua akun di background">Sync Semua</button>
+        <button class="btn btn-ghost btn-with-icon" id="btnHomeOpenFolder" title="Buka folder video yang tersimpan">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Folder Video</span>
+        </button>
         <button class="btn btn-ghost" id="btnHomeSettings">Settings</button>
         <button class="btn btn-primary" id="btnAddAccount">+ Tambah Akun</button>
       </div>
@@ -57,7 +61,10 @@
           <span class="pill-dot"></span>
           <span id="autoDownloadText">Auto Download</span>
         </label>
-        <button class="btn btn-ghost btn-sm" id="btnOpenFolder">Folder</button>
+        <button class="btn btn-ghost btn-sm btn-with-icon" id="btnOpenFolder" title="Buka folder video yang tersimpan">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Folder Video</span>
+        </button>
         <button class="btn btn-ghost btn-sm" id="btnStudioSettings">Settings</button>
       </div>
     </header>
@@ -66,49 +73,47 @@
     <section class="setup-panel">
       <div class="setup-prompt-col">
         <div class="field-head">
-          <label for="masterPrompt">Prompt Generate Video</label>
-          <span class="subtle">Otomatis terdeteksi ke semua 5 kartu</span>
+          <div class="prompt-head-left">
+            <label for="masterPrompt">Prompt Generate Video</label>
+            <span class="prompt-status-pill" id="promptStatusBadge">Tersimpan</span>
+          </div>
+          <div class="prompt-toolbar">
+            <button type="button" class="btn btn-ghost btn-xs btn-with-icon" id="btnPromptWrite" title="Tulis prompt baru dari awal">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span>Tulis</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs btn-with-icon" id="btnPromptEdit" title="Edit prompt yang tersimpan">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+              <span>Edit</span>
+            </button>
+            <button type="button" class="btn btn-primary btn-xs btn-with-icon" id="btnPromptSave" title="Simpan prompt dan terapkan ke semua 5 kartu">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+              <span>Simpan</span>
+            </button>
+          </div>
         </div>
         <textarea
           id="masterPrompt"
           rows="3"
-          placeholder="Tulis prompt gerakan video di sini... contoh: Kamera slow zoom sinematik, pencahayaan alami, gerakan lembut realistis"
+          placeholder="Klik 'Tulis' lalu ketik/paste prompt video di sini, lalu klik 'Simpan' — otomatis ditarik ke semua 5 kartu di bawah..."
         ></textarea>
       </div>
 
       <div class="setup-render-col">
         <div class="field-head">
           <label>Pengaturan Render (Google Flow)</label>
-          <span class="credit-badge" id="renderSummaryBadge">15 kredit / video</span>
+          <span class="credit-badge" id="renderSummaryBadge">30 kredit / video</span>
         </div>
-        <div class="render-fields">
+        <div class="render-simple">
           <div class="r-field">
-            <span>Model</span>
+            <span>Model Video</span>
             <select id="selModel"></select>
           </div>
-          <div class="r-field">
-            <span>Orientasi</span>
-            <select id="selRatio">
-              <option value="9:16">Portrait (9:16)</option>
-              <option value="16:9">Landscape (16:9)</option>
-              <option value="1:1">Square (1:1)</option>
-            </select>
-          </div>
-          <div class="r-field">
-            <span>Durasi</span>
-            <select id="selDuration"></select>
-          </div>
-          <div class="r-field">
-            <span>Kualitas</span>
-            <select id="selResolution">
-              <option value="720p" selected>720p</option>
-              <option value="1080p">1080p</option>
-              <option value="4K">4K</option>
-            </select>
-          </div>
-          <div class="r-field">
-            <span>Kredit</span>
-            <input type="number" id="inpCredits" min="1" max="500" value="15" />
+          <div class="spec-chips" id="renderSpecChips">
+            <span class="spec-chip" id="specRatio">Portrait (9:16)</span>
+            <span class="spec-chip" id="specDuration">10 detik</span>
+            <span class="spec-chip" id="specResolution">720p</span>
+            <span class="spec-chip" id="specOutput">Output x1</span>
           </div>
         </div>
       </div>
@@ -119,7 +124,7 @@
       <div class="action-hint">
         <span>Paste gambar <kbd>Ctrl</kbd>+<kbd>V</kbd></span>
         <span class="sep">•</span>
-        <span>Download otomatis berurutan (<code>01</code>, <code>02</code>, <code>03</code>...)</span>
+        <span>Auto-download langsung ke folder video</span>
         <span class="sep">•</span>
         <span id="batchInfo">0 kartu siap • 0 kredit</span>
       </div>
@@ -239,7 +244,10 @@
         <div class="preview-meta">
           <span id="previewFileName" class="subtle"></span>
           <div class="header-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="btnPreviewFolder">Buka Folder</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnPreviewFolder" title="Buka folder video yang tersimpan">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span>Buka Folder</span>
+            </button>
             <button type="button" class="btn btn-primary btn-sm" id="btnPreviewDownload">Download</button>
           </div>
         </div>

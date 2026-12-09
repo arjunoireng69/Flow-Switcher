@@ -407,15 +407,26 @@ func (qm *QueueManager) processLoop() {
 				if cost <= 0 {
 					cost = 15
 				}
+				// First deduct locally for instant UI feedback, then pull the exact live credit balance from Google Flow!
 				updatedAcc, _ := qm.store.UpdateAccount(acc.ID, func(a *Account) {
-					a.Credits -= cost
+					if a.Credits >= cost {
+						a.Credits -= cost
+					} else {
+						a.Credits = 0
+					}
 				})
-				// Keep background Flow browser alive while credits remain;
+				if settings.Mode == "live" && qm.bm != nil {
+					if liveCredits, okLive := qm.bm.RefreshAccountCreditsLive(acc.ID); okLive {
+						updatedAcc.Credits = liveCredits
+						updatedAcc.CreditsSynced = true
+					}
+				}
+				// Keep Flow browser alive while credits remain;
 				// automatically close the account's Flow browser once credits are depleted!
 				if settings.Mode == "live" && qm.bm != nil && updatedAcc.CreditsSynced && updatedAcc.Credits < cost {
 					qm.emit("log", LogEntry{
 						Level:   "info",
-						Message: fmt.Sprintf(`Kredit "%s" habis (sisa %d kredit) — browser Flow background otomatis ditutup.`, updatedAcc.Name, updatedAcc.Credits),
+						Message: fmt.Sprintf(`Kredit "%s" habis (sisa %d kredit) — browser Flow otomatis ditutup.`, updatedAcc.Name, updatedAcc.Credits),
 					})
 					qm.bm.CloseChromeOnly(acc.ID)
 				}

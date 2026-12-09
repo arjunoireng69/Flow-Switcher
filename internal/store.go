@@ -13,13 +13,15 @@ import (
 )
 
 type ModelPreset struct {
-	ID              string      `json:"id"`
-	Label           string      `json:"label"`
-	FlowTextMatch   []string    `json:"flowTextMatch"`
-	DefaultDuration int         `json:"defaultDuration"`
-	DefaultCredits  int         `json:"defaultCredits"`
-	Durations       []int       `json:"durations"`
-	CreditsByDur    map[int]int `json:"creditsByDur"`
+	ID                 string      `json:"id"`
+	Label              string      `json:"label"`
+	FlowTextMatch      []string    `json:"flowTextMatch"`
+	DefaultDuration    int         `json:"defaultDuration"`
+	DefaultCredits     int         `json:"defaultCredits"`
+	DefaultAspectRatio string      `json:"defaultAspectRatio"`
+	DefaultResolution  string      `json:"defaultResolution"`
+	Durations          []int       `json:"durations"`
+	CreditsByDur       map[int]int `json:"creditsByDur"`
 }
 
 type Account struct {
@@ -144,62 +146,41 @@ var AccountColors = []string{
 	"#6366f1", "#10b981", "#ec4899", "#f59e0b", "#06b6d4", "#8b5cf6", "#ef4444",
 }
 
-// ModelPresets mirrors Google Flow's video models, durations, and credit rates.
+// ModelPresets mirrors Google Flow's 2 active video models & fixed specs:
+// 1) Omni 1.2 Flash (default): 10s, Portrait 9:16, 720p, Output x1, 30 credits
+// 2) Veo 3.1 - Lite: 8s, Portrait 9:16, 360p, Output x1, 10 credits
 var ModelPresets = []ModelPreset{
 	{
-		ID:              "omniflash-1.1",
-		Label:           "Omni 1.1 Flash",
-		FlowTextMatch:   []string{"Omni 1.1 Flash", "Omni Flash 1.1", "Omni Flash"},
-		DefaultDuration: 10,
-		DefaultCredits:  15,
-		Durations:       []int{4, 6, 8, 10},
-		CreditsByDur:    map[int]int{4: 10, 6: 12, 8: 15, 10: 15},
+		ID:                 "omniflash-1.2",
+		Label:              "Omni 1.2 Flash",
+		FlowTextMatch:      []string{"Omni 1.2 Flash", "Omni Flash 1.2"},
+		DefaultDuration:    10,
+		DefaultCredits:     30,
+		DefaultAspectRatio: "9:16",
+		DefaultResolution:  "720p",
+		Durations:          []int{10},
+		CreditsByDur:       map[int]int{10: 30},
 	},
 	{
-		ID:              "omniflash-1.2",
-		Label:           "Omni 1.2 Flash",
-		FlowTextMatch:   []string{"Omni 1.2 Flash", "Omni Flash 1.2"},
-		DefaultDuration: 10,
-		DefaultCredits:  30,
-		Durations:       []int{4, 6, 8, 10, 15},
-		CreditsByDur:    map[int]int{4: 15, 6: 20, 8: 25, 10: 30, 15: 45},
+		ID:                 "veo-3.1-lite",
+		Label:              "Veo 3.1 - Lite",
+		FlowTextMatch:      []string{"Veo 3.1 - Lite", "Veo 3.1 Lite", "Veo 3 Lite", "Veo Lite"},
+		DefaultDuration:    8,
+		DefaultCredits:     10,
+		DefaultAspectRatio: "9:16",
+		DefaultResolution:  "360p",
+		Durations:          []int{8},
+		CreditsByDur:       map[int]int{8: 10},
 	},
-	{
-		ID:              "omni-pro",
-		Label:           "Omni Pro",
-		FlowTextMatch:   []string{"Omni Pro", "Gemini Omni Pro"},
-		DefaultDuration: 10,
-		DefaultCredits:  50,
-		Durations:       []int{4, 6, 8, 10},
-		CreditsByDur:    map[int]int{4: 25, 6: 35, 8: 40, 10: 50},
-	},
-	{
-		ID:              "veo-3.1-lite",
-		Label:           "Veo 3.1 - Lite",
-		FlowTextMatch:   []string{"Veo 3.1 - Lite", "Veo 3.1 Lite", "Veo Lite"},
-		DefaultDuration: 8,
-		DefaultCredits:  10,
-		Durations:       []int{5, 8},
-		CreditsByDur:    map[int]int{5: 10, 8: 10},
-	},
-	{
-		ID:              "veo-3.1-fast",
-		Label:           "Veo 3.1 - Fast",
-		FlowTextMatch:   []string{"Veo 3.1 - Fast", "Veo 3.1 Fast", "Veo 3 Fast", "Veo Fast"},
-		DefaultDuration: 8,
-		DefaultCredits:  20,
-		Durations:       []int{5, 8},
-		CreditsByDur:    map[int]int{5: 15, 8: 20},
-	},
-	{
-		ID:              "veo-3.1-quality",
-		Label:           "Veo 3.1 - Quality",
-		FlowTextMatch:   []string{"Veo 3.1 - Quality", "Veo 3.1 Quality", "Veo 3 Quality"},
-		DefaultDuration: 8,
-		DefaultCredits:  100,
-		Durations:       []int{5, 8},
-		CreditsByDur:    map[int]int{5: 60, 8: 100},
-	},
+}
+
+func PresetByID(id string) ModelPreset {
+	for _, p := range ModelPresets {
+		if p.ID == id {
+			return p
+		}
+	}
+	return ModelPresets[0]
 }
 
 func shortID(prefix string) string {
@@ -261,11 +242,11 @@ func (s *Store) defaultState() PersistentState {
 			AutoRotateAccount:    true,
 			DownloadDir:          s.DownloadsDir,
 			MasterPrompt:         "",
-			DefaultModel:         "omniflash-1.1",
+			DefaultModel:         "omniflash-1.2",
 			DefaultDuration:      10,
-			DefaultCreditsCost:   15,
-			DefaultAspectRatio:   "9:16", // Portrait default per user example
-			DefaultResolution:    "720p", // 720p native Flow download default
+			DefaultCreditsCost:   30,
+			DefaultAspectRatio:   "9:16",
+			DefaultResolution:    "720p",
 			DefaultNativeAudio:   true,
 			DelayBetweenCardsSec: 2,
 		},
@@ -279,9 +260,9 @@ func (s *Store) defaultCards() []Card {
 		cards[i] = Card{
 			Slot:          i + 1,
 			ID:            fmt.Sprintf("card-%d", i+1),
-			Model:         "omniflash-1.1",
+			Model:         "omniflash-1.2",
 			Duration:      10,
-			CreditsCost:   15,
+			CreditsCost:   30,
 			AspectRatio:   "9:16",
 			Resolution:    "720p",
 			NativeAudio:   true,
@@ -305,18 +286,13 @@ func (s *Store) load() {
 	if s.state.Settings.Mode == "" {
 		s.state.Settings.Mode = "live"
 	}
-	if s.state.Settings.DefaultModel == "" {
-		s.state.Settings.DefaultModel = "omniflash-1.1"
-	}
-	if s.state.Settings.DefaultDuration == 0 {
-		s.state.Settings.DefaultDuration = 10
-	}
-	if s.state.Settings.DefaultCreditsCost == 0 {
-		s.state.Settings.DefaultCreditsCost = 15
-	}
-	if s.state.Settings.DefaultAspectRatio == "" {
-		s.state.Settings.DefaultAspectRatio = "9:16"
-	}
+	// Normalize model to one of the 2 supported Google Flow presets & enforce its fixed specs!
+	preset := PresetByID(s.state.Settings.DefaultModel)
+	s.state.Settings.DefaultModel = preset.ID
+	s.state.Settings.DefaultDuration = preset.DefaultDuration
+	s.state.Settings.DefaultCreditsCost = preset.DefaultCredits
+	s.state.Settings.DefaultAspectRatio = preset.DefaultAspectRatio
+	s.state.Settings.DefaultResolution = preset.DefaultResolution
 	if !s.state.Settings.BrowserVisibleMigrated {
 		s.state.Settings.HeadlessGenerate = false
 		s.state.Settings.BrowserVisibleMigrated = true

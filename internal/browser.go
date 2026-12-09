@@ -470,17 +470,20 @@ function extractCreditsAndReset(extraSelector) {
 	const lines = fullText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
 	let credits = null;
-	// Try explicit credit patterns (highest priority: "1.050 kredit Google Flow" / "55 Google Flow credits")
+	// Try explicit credit patterns in strict priority order across ALL lines:
+	// Pattern 0 ("1.050 kredit Google Flow" / "55 Google Flow credits") ALWAYS beats generic patterns!
 	const patterns = [
 		/(\d[\d.,]*)\s*(?:kredit\s*google\s*flow|google\s*flow\s*credits?)/i,
 		/(\d[\d.,]*)\s*\/\s*\d[\d.,]*\s*(?:flow\s*|ai\s*)?(?:credits?|kredit)/i,
 		/(\d[\d.,]*)\s*(?:flow\s*|ai\s*|monthly\s*|bulanan\s*)?(?:credits?|kredit)\b/i,
 		/(?:sisa\s*|remaining\s*|available\s*|monthly\s*)?(?:flow\s*|ai\s*)?(?:credits?|kredit)\s*[:\-]?\s*(\d[\d.,]*)/i
 	];
-	for (const line of lines) {
-		// Skip promo / pricing strings mentioning "15 credits per video" or "30 credits"
-		if (/per\s*video|\/\s*video|mulai\s*dari|starting\s*at/i.test(line)) continue;
-		for (const re of patterns) {
+	const isCostOrPromoLine = (line) =>
+		/per\s*video|\/\s*video|mulai\s*dari|starting\s*at|menggunakan\s*\d+|using\s*\d+|membuat\s*\d+\s*video|\(\s*\d+\s*(?:credits?|kredit)\s*\)|omni\s*1\.|veo\s*3/i.test(line);
+
+	for (const re of patterns) {
+		for (const line of lines) {
+			if (isCostOrPromoLine(line)) continue;
 			const m = line.match(re);
 			if (m) {
 				const rawNum = m[1].replace(/[.,](?=\d{3}\b)/g, '').replace(/[^\d]/g, '');
@@ -729,7 +732,7 @@ func (bm *BrowserManager) probeCreditsAndResetOnTab(tabCtx context.Context) (Ses
 	var out probeOut
 	for attempt := 1; attempt <= 3; attempt++ {
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(readFeatureJS, &out))
-		if out.Credits != nil && out.ResetInfo != "" {
+		if out.PopoverOpen && out.Credits != nil && out.ResetInfo != "" {
 			break
 		}
 
@@ -938,7 +941,7 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 		}
 	}
 
-	if !keepAlive {
+	if !keepAlive && !wasRunning {
 		defer bm.CloseChromeOnly(accountID)
 	}
 
@@ -952,14 +955,20 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 	}
 	defer cleanup()
 
-	// If background Chrome was already open from an earlier failed attempt, reload flow.google.com fresh!
-	if wasRunning && !acc.CreditsSynced {
+	// Always refresh flow.google.com on Sync when Chrome was already open so Flow fetches the latest server credits!
+	if wasRunning {
 		cfg := bm.store.GetFlowConfig()
 		flowURL := cfg.FlowURL
 		if flowURL == "" {
 			flowURL = "https://flow.google.com"
 		}
-		_ = chromedp.Run(tabCtx, chromedp.Navigate(flowURL))
+		var curURL string
+		_ = chromedp.Run(tabCtx, chromedp.Location(&curURL))
+		if strings.Contains(curURL, "/project") || !isFlowURL(curURL) {
+			_ = chromedp.Run(tabCtx, chromedp.Navigate(flowURL))
+		} else {
+			_ = chromedp.Run(tabCtx, chromedp.Reload())
+		}
 		time.Sleep(1500 * time.Millisecond)
 	}
 
@@ -979,7 +988,8 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 		return SessionCheckResult{}, lastErr
 	}
 
-	if res.LoggedIn && (res.DetectedCredits == nil || res.CreditResetInfo == "") {
+	// ALWAYS open the Google Flow profile popover on Sync so we pull the real-time server credit balance & reset date!
+	if res.LoggedIn {
 		if probed, errP := bm.probeCreditsAndResetOnTab(tabCtx); errP == nil {
 			if probed.DetectedCredits != nil {
 				res.DetectedCredits = probed.DetectedCredits
@@ -987,7 +997,7 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 			if probed.CreditResetInfo != "" {
 				res.CreditResetInfo = probed.CreditResetInfo
 			}
-			if probed.DetectedEmail != "" && res.DetectedEmail == "" {
+			if probed.DetectedEmail != "" {
 				res.DetectedEmail = probed.DetectedEmail
 			}
 		}
@@ -1021,6 +1031,43 @@ func (bm *BrowserManager) CheckAccountSession(accountID string, keepAlive bool) 
 		}
 	}
 	return res, nil
+}
+
+// RefreshAccountCreditsLive reads the latest real credit balance & reset date directly from
+// an account's currently open Flow Chrome tab (e.g. right after generating a video) without navigating away.
+func (bm *BrowserManager) RefreshAccountCreditsLive(accountID string) (int, bool) {
+	acc, ok := bm.store.GetAccountByID(accountID)
+	if !ok || !IsCDPAlive(acc.DebugPort) {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+	defer cancel()
+
+	tabCtx, cleanup, err := bm.connectContext(ctx, accountID, false)
+	if err != nil {
+		return 0, false
+	}
+	defer cleanup()
+
+	probed, err := bm.probeCreditsAndResetOnTab(tabCtx)
+	if err != nil || probed.DetectedCredits == nil {
+		return 0, false
+	}
+
+	_, _ = bm.store.UpdateAccount(accountID, func(a *Account) {
+		a.Credits = *probed.DetectedCredits
+		a.CreditsSynced = true
+		a.LastCheckedAt = time.Now().Format(time.RFC3339)
+		if probed.CreditResetInfo != "" {
+			a.CreditResetInfo = probed.CreditResetInfo
+		}
+		if probed.DetectedEmail != "" {
+			a.Email = probed.DetectedEmail
+			a.Name = probed.DetectedEmail
+		}
+	})
+	bm.emit("accounts", bm.store.GetAccounts())
+	return *probed.DetectedCredits, true
 }
 
 // CloseChromeOnly gracefully closes Chrome via CDP Browser.close (flushing cookies!)

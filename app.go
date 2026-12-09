@@ -199,28 +199,32 @@ func (a *App) CheckAccount(id string) (internal.SessionCheckResult, error) {
 	return res, nil
 }
 
-// SyncAllAccounts silently syncs email, credits, and credit reset date for all accounts sequentially.
+// SyncAllAccounts silently syncs email, live credits, and credit reset date for ALL accounts sequentially.
 func (a *App) SyncAllAccounts() int {
 	accounts := a.store.GetAccounts()
 	activeID := a.store.GetActiveAccountID()
 	synced := 0
 	for _, acc := range accounts {
+		// Only skip brand-new accounts whose Chrome profile folder has never been used
 		if acc.Status == "idle" && acc.Email == "" {
-			continue
+			if entries, err := os.ReadDir(acc.ProfileDir); err != nil || len(entries) == 0 {
+				continue
+			}
 		}
 		a.emit("log", internal.LogEntry{
 			Level:   "info",
-			Message: fmt.Sprintf(`Sync kredit "%s"...`, acc.Name),
+			Message: fmt.Sprintf(`Sync kredit terbaru "%s"...`, acc.Name),
 		})
-		// Keep active account warm in background; close others after reading to save RAM
-		keepWarm := acc.ID == activeID
+		// Keep active account warm only if headless background mode is enabled; otherwise close after sync to save RAM
+		keepWarm := acc.ID == activeID && a.store.GetSettings().HeadlessGenerate
 		if res, err := a.bm.CheckAccountSession(acc.ID, keepWarm); err == nil && res.LoggedIn {
 			synced++
 		}
 	}
+	a.emit("accounts", a.store.GetAccounts())
 	a.emit("log", internal.LogEntry{
 		Level:   "success",
-		Message: fmt.Sprintf("Sync selesai (%d akun aktif).", synced),
+		Message: fmt.Sprintf("Sync selesai (%d akun diperbarui).", synced),
 	})
 	return synced
 }
@@ -241,19 +245,12 @@ func (a *App) UpdateSettings(st internal.Settings) internal.Settings {
 		}
 		cur.ChromePath = strings.TrimSpace(st.ChromePath)
 		if st.DefaultModel != "" {
-			cur.DefaultModel = st.DefaultModel
-		}
-		if st.DefaultDuration > 0 {
-			cur.DefaultDuration = st.DefaultDuration
-		}
-		if st.DefaultCreditsCost > 0 {
-			cur.DefaultCreditsCost = st.DefaultCreditsCost
-		}
-		if st.DefaultAspectRatio != "" {
-			cur.DefaultAspectRatio = st.DefaultAspectRatio
-		}
-		if st.DefaultResolution != "" {
-			cur.DefaultResolution = st.DefaultResolution
+			preset := internal.PresetByID(st.DefaultModel)
+			cur.DefaultModel = preset.ID
+			cur.DefaultDuration = preset.DefaultDuration
+			cur.DefaultCreditsCost = preset.DefaultCredits
+			cur.DefaultAspectRatio = preset.DefaultAspectRatio
+			cur.DefaultResolution = preset.DefaultResolution
 		}
 		cur.DefaultNativeAudio = st.DefaultNativeAudio
 		if st.DelayBetweenCardsSec >= 0 {
@@ -292,11 +289,28 @@ func (a *App) PickDownloadFolder() (string, error) {
 	return dir, nil
 }
 
-func (a *App) OpenDownloadsFolder() string {
-	dir := a.store.GetSettings().DownloadDir
+func openWindowsFolder(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	dir = filepath.Clean(dir)
 	_ = os.MkdirAll(dir, 0o755)
 	_ = exec.Command("explorer.exe", dir).Start()
 	return dir
+}
+
+func (a *App) OpenDownloadsFolder() string {
+	return openWindowsFolder(a.store.GetSettings().DownloadDir)
+}
+
+// OpenCardFolder opens Windows Explorer straight into the folder where the card's video is saved.
+func (a *App) OpenCardFolder(slot int) string {
+	if card, ok := a.store.GetCard(slot); ok && card.VideoLocalPath != "" {
+		if _, err := os.Stat(card.VideoLocalPath); err == nil {
+			return openWindowsFolder(filepath.Dir(card.VideoLocalPath))
+		}
+	}
+	return a.OpenDownloadsFolder()
 }
 
 // --- Cards ---

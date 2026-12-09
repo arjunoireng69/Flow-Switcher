@@ -18,11 +18,11 @@ func TestSequentialQueueAndAutoRotate(t *testing.T) {
 	if len(cards) != 5 {
 		t.Fatalf("expected 5 cards, got %d", len(cards))
 	}
-	if cards[0].Model != "omniflash-1.1" || cards[0].Duration != 10 || cards[0].CreditsCost != 15 {
+	if cards[0].Model != "omniflash-1.2" || cards[0].Duration != 10 || cards[0].CreditsCost != 30 || cards[0].Resolution != "720p" {
 		t.Fatalf("unexpected default spec: %+v", cards[0])
 	}
 
-	store.AddAccount("Akun A", "a@example.com", 15, "")
+	store.AddAccount("Akun A", "a@example.com", 30, "")
 	store.AddAccount("Akun B", "b@example.com", 150, "")
 
 	store.UpdateSettings(func(s *Settings) {
@@ -58,11 +58,11 @@ func TestSequentialQueueAndAutoRotate(t *testing.T) {
 	if c1.UsedAccountName != "a@example.com" || c2.UsedAccountName != "b@example.com" {
 		t.Fatalf("auto-rotate / email-sync mismatch: c1=%s c2=%s", c1.UsedAccountName, c2.UsedAccountName)
 	}
-	if c1.VideoFileName != "01 Sunrise drone shot.mp4" {
-		t.Fatalf("expected 01 prefix filename, got %q", c1.VideoFileName)
+	if c1.VideoFileName != "Sunrise drone shot.mp4" {
+		t.Fatalf("expected clean filename without 01 prefix, got %q", c1.VideoFileName)
 	}
-	if c2.VideoFileName != "02 Product orbit slow.mp4" {
-		t.Fatalf("expected 02 prefix filename, got %q", c2.VideoFileName)
+	if c2.VideoFileName != "Product orbit slow.mp4" {
+		t.Fatalf("expected clean filename without 02 prefix, got %q", c2.VideoFileName)
 	}
 	if _, err := os.Stat(c1.VideoLocalPath); err != nil {
 		t.Fatalf("card 1 output missing: %v", err)

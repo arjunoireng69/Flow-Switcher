@@ -340,7 +340,7 @@ func (s *Store) defaultState() PersistentState {
 			AutoDownload:            true,
 			AutoRotateAccount:       true,
 			DownloadDir:             s.DownloadsDir,
-			MasterPrompt:            "",
+			MasterPrompt:            "A 10-second vertical 9:16 commercial video featuring the exact product from the reference image, smooth cinematic camera motion, natural studio lighting, sharp realistic details, clean product showcase.",
 			PromptMode:              "manual",
 			GeminiAPIKey:            "",
 			GeminiModel:             DefaultGeminiModel,

@@ -29,6 +29,7 @@ import (
 
 var (
 	ErrInsufficientCredits = errors.New("kredit Google Flow tidak cukup")
+	ErrEmptyPrompt         = errors.New("prompt video masih kosong")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
@@ -1582,6 +1583,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	cleanPrompt := alignPromptWithCardSettings(card.Prompt, card)
 	if cleanPrompt == "" {
 		cleanPrompt = strings.TrimSpace(card.Prompt)
+	}
+	if cleanPrompt == "" {
+		return GenerationResult{}, fmt.Errorf(`%w: isi dulu di kotak prompt kartu atau sub-tab "Prompt & Default Flow"`, ErrEmptyPrompt)
 	}
 	promptCheckPrefix := cleanPrompt
 	if len(promptCheckPrefix) > 20 {

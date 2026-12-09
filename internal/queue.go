@@ -362,6 +362,11 @@ func (qm *QueueManager) EnqueueSingle(slot int) (QueueStatus, error) {
 	if strings.TrimSpace(card.ImagePath) == "" {
 		return QueueStatus{}, fmt.Errorf("Kartu %d belum ada gambar! Upload atau paste gambar dulu sebelum generate.", slot)
 	}
+	stNow := qm.store.GetSettings()
+	willAutoAI := stNow.PromptMode == "gemini" && strings.TrimSpace(stNow.GeminiAPIKey) != "" && qm.gemini != nil
+	if strings.TrimSpace(card.Prompt) == "" && !willAutoAI {
+		return QueueStatus{}, fmt.Errorf(`Prompt Kartu %d masih kosong! Isi dulu di sub-tab "Prompt & Default Flow" atau ketik langsung di kotak prompt kartu.`, slot)
+	}
 
 	qm.mu.Lock()
 	if qm.containsSlotLocked(slot) {
@@ -435,6 +440,15 @@ func (qm *QueueManager) EnqueueAllSequential() (QueueStatus, error) {
 	}
 	if len(ready) == 0 {
 		return QueueStatus{}, fmt.Errorf("Semua kartu yang berisi gambar sudah selesai & tersimpan. Upload gambar baru atau klik Generate di kartu tertentu untuk render ulang.")
+	}
+	stNow := qm.store.GetSettings()
+	willAutoAI := stNow.PromptMode == "gemini" && strings.TrimSpace(stNow.GeminiAPIKey) != "" && qm.gemini != nil
+	if !willAutoAI {
+		for _, slot := range ready {
+			if c, ok := qm.store.GetCard(slot); ok && strings.TrimSpace(c.Prompt) == "" {
+				return QueueStatus{}, fmt.Errorf(`Prompt Kartu %d masih kosong! Isi dulu di sub-tab "Prompt & Default Flow" atau ketik langsung di kotak prompt kartu.`, slot)
+			}
+		}
 	}
 
 	sort.Ints(ready)
@@ -911,7 +925,7 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		qm.mu.Lock()
 		stopped := qm.stopRequested
 		qm.mu.Unlock()
-		if err != nil && ctx.Err() == nil && !stopped && settings.AutoRotateAccount && attempt < 5 {
+		if err != nil && !errors.Is(err, ErrEmptyPrompt) && ctx.Err() == nil && !stopped && settings.AutoRotateAccount && attempt < 5 {
 			if settings.Mode == "live" && qm.bm != nil && !acc.IsVirtual {
 				qm.bm.CloseChromeOnly(acc.ID)
 			}

@@ -446,10 +446,15 @@ func (a *App) PickCardImagesBulk() ([]internal.Card, error) {
 		mediaURL := "/media/uploads/" + storedName
 		autoProd := internal.ExtractProductNameFromFilename(fileName)
 		_, _ = a.store.UpdateCard(slot, func(c *internal.Card) {
+			prevHadVideo := c.Status == "completed" || c.VideoLocalPath != ""
 			c.ImagePath = fullPath
 			c.ImageURL = mediaURL
 			c.ImageName = fileName
-			c.ProductName = autoProd
+			if autoProd != "" {
+				c.ProductName = autoProd
+			} else if prevHadVideo {
+				c.ProductName = ""
+			}
 			// New image loaded -> reset previous completed/error render state so Generate All includes this card!
 			c.Status = "idle"
 			c.Progress = 0
@@ -496,6 +501,7 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 	mediaURL := "/media/uploads/" + storedName
 	autoProd := internal.ExtractProductNameFromFilename(fileName)
 	card, err := a.store.UpdateCard(slot, func(c *internal.Card) {
+		prevHadVideo := c.Status == "completed" || c.VideoLocalPath != ""
 		c.ImagePath = fullPath
 		c.ImageURL = mediaURL
 		if fileName != "" {
@@ -503,7 +509,11 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 		} else {
 			c.ImageName = storedName
 		}
-		c.ProductName = autoProd
+		if autoProd != "" {
+			c.ProductName = autoProd
+		} else if prevHadVideo {
+			c.ProductName = ""
+		}
 		// New image uploaded/pasted -> clear previous completed/error state so Generate All renders it cleanly!
 		c.Status = "idle"
 		c.Progress = 0

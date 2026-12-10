@@ -76,6 +76,13 @@
   }
 
   async function flushAllPendingCardEdits() {
+    for (const c of state.cards || []) {
+      const inp = getDomProductInput(c.slot);
+      if (inp && inp.value.trim() !== String(c.productName || '').trim()) {
+        pendingProductSlots.set(c.slot, inp.value);
+        productEditSeq.set(c.slot, (productEditSeq.get(c.slot) || 0) + 1);
+      }
+    }
     const prodSlots = Array.from(pendingProductSlots.keys());
     const promptSlots = Array.from(pendingPromptSlots.keys());
     await Promise.all([
@@ -84,7 +91,48 @@
     ]);
   }
 
-  function clearPendingCardEdit(slot) {
+  function getDomProductInput(slot) {
+    return document.querySelector(`.scene-card[data-slot="${Number(slot)}"] [data-role="card-product"]`);
+  }
+
+  // Merge an incoming card from backend without EVER clobbering user-typed product names or prompts!
+  function mergeIncomingCard(c) {
+    if (!c) return c;
+    const merged = { ...c };
+    const slot = Number(c.slot);
+    const prodInp = getDomProductInput(slot);
+    const domProdVal = prodInp ? prodInp.value : '';
+
+    if (pendingProductSlots.has(slot)) {
+      merged.productName = pendingProductSlots.get(slot);
+    } else if (merged.imagePath && !String(merged.productName || '').trim() && domProdVal.trim()) {
+      // Card still has an image and user already has text in the product box -> NEVER wipe it! Re-sync to backend!
+      merged.productName = domProdVal;
+      pendingProductSlots.set(slot, domProdVal);
+      productEditSeq.set(slot, (productEditSeq.get(slot) || 0) + 1);
+      setTimeout(() => {
+        void flushProductSave(slot);
+      }, 50);
+    }
+
+    if (pendingPromptSlots.has(slot)) {
+      merged.promptOverride = pendingPromptSlots.get(slot);
+    }
+
+    const effectiveProd = String(merged.productName || '').trim();
+    if (pendingProductSlots.has(slot) || pendingPromptSlots.has(slot) || effectiveProd) {
+      const base =
+        merged.promptOverride && merged.promptOverride.trim()
+          ? merged.promptOverride
+          : state.settings.masterPrompt || '';
+      if (!merged.promptOverride || !merged.promptOverride.trim() || pendingProductSlots.has(slot) || pendingPromptSlots.has(slot)) {
+        merged.prompt = injectProductIntoPrompt(base, effectiveProd);
+      }
+    }
+    return merged;
+  }
+
+  function clearPendingCardEdit(slot, clearDom = false) {
     slot = Number(slot);
     clearTimeout(overrideTimers.get(`prod-${slot}`));
     overrideTimers.delete(`prod-${slot}`);
@@ -94,6 +142,10 @@
     pendingPromptSlots.delete(slot);
     productEditSeq.set(slot, (productEditSeq.get(slot) || 0) + 1);
     promptEditSeq.set(slot, (promptEditSeq.get(slot) || 0) + 1);
+    if (clearDom) {
+      const prodInp = getDomProductInput(slot);
+      if (prodInp) prodInp.value = '';
+    }
   }
 
   function App() {
@@ -239,22 +291,7 @@
     window.runtime.EventsOn('cards', (cards) => {
       const incoming = cards || [];
       // Preserve any in-flight/unsaved local productName or promptOverride edits so background events NEVER wipe other cards!
-      state.cards = incoming.map((c) => {
-        const merged = { ...c };
-        if (pendingProductSlots.has(c.slot)) {
-          merged.productName = pendingProductSlots.get(c.slot);
-        }
-        if (pendingPromptSlots.has(c.slot)) {
-          merged.promptOverride = pendingPromptSlots.get(c.slot);
-        }
-        if (pendingProductSlots.has(c.slot) || pendingPromptSlots.has(c.slot)) {
-          const base = merged.promptOverride && merged.promptOverride.trim()
-            ? merged.promptOverride
-            : state.settings.masterPrompt || '';
-          merged.prompt = injectProductIntoPrompt(base, merged.productName);
-        }
-        return merged;
-      });
+      state.cards = incoming.map((c) => mergeIncomingCard(c));
       patchCardsInPlace();
       renderHomeHub();
       renderAccountsPage();
@@ -814,7 +851,11 @@
 
       const prodInp = el.querySelector('[data-role="card-product"]');
       if (prodInp && document.activeElement !== prodInp && !pendingProductSlots.has(card.slot)) {
-        prodInp.value = card.productName || '';
+        const nextProd = card.productName || '';
+        // Only overwrite DOM with empty string if the card's image was explicitly removed; never wipe a user-filled product name!
+        if (nextProd !== '' || !card.imagePath) {
+          prodInp.value = nextProd;
+        }
       }
 
       const isOverridden = Boolean(card.promptOverride && card.promptOverride.trim());
@@ -831,7 +872,11 @@
 
       const ta = el.querySelector('[data-role="card-prompt"]');
       if (document.activeElement !== ta && !pendingPromptSlots.has(card.slot)) {
-        const effectivePrompt = card.prompt || injectProductIntoPrompt(isOverridden ? card.promptOverride : masterText, card.productName);
+        const liveProd = (prodInp && prodInp.value.trim()) || card.productName || '';
+        const effectivePrompt =
+          liveProd && (!isOverridden || pendingProductSlots.has(card.slot))
+            ? injectProductIntoPrompt(isOverridden ? card.promptOverride : masterText, liveProd)
+            : card.prompt || injectProductIntoPrompt(isOverridden ? card.promptOverride : masterText, liveProd);
         ta.placeholder =
           state.settings.promptMode === 'gemini'
             ? 'Klik AI atau Generate All untuk auto-prompt...'
@@ -989,7 +1034,7 @@
       try {
         const updated = await App().GenerateCardPromptAI(Number(slot));
         const idx = state.cards.findIndex((c) => c.slot === Number(slot));
-        if (idx !== -1 && updated) state.cards[idx] = updated;
+        if (idx !== -1 && updated) state.cards[idx] = mergeIncomingCard(updated);
         patchCardsInPlace();
         updateBatchBar();
       } catch (err) {
@@ -1001,11 +1046,12 @@
     // In Manual prompt mode: if the uploaded/pasted image has no productName yet,
     // auto-identify the product name via Gemini Vision so prompt & filename get the exact product name!
     const cur = state.cards.find((c) => c.slot === Number(slot));
-    if (cur && cur.imagePath && !(cur.productName || '').trim() && typeof App().IdentifyCardProductName === 'function') {
+    const domProd = getDomProductInput(slot)?.value?.trim() || '';
+    if (cur && cur.imagePath && !(cur.productName || '').trim() && !domProd && typeof App().IdentifyCardProductName === 'function') {
       try {
         const updated = await App().IdentifyCardProductName(Number(slot));
         const idx = state.cards.findIndex((c) => c.slot === Number(slot));
-        if (idx !== -1 && updated) state.cards[idx] = updated;
+        if (idx !== -1 && updated) state.cards[idx] = mergeIncomingCard(updated);
         patchCardsInPlace();
       } catch {
         // Silent fallback: queue worker will still try or fall back cleanly
@@ -1017,7 +1063,7 @@
     const b64 = await fileToBase64(file);
     const card = await App().UploadCardImage(Number(slot), file.name || `paste_${Date.now()}.png`, b64);
     const idx = state.cards.findIndex((c) => c.slot === Number(slot));
-    if (idx !== -1) state.cards[idx] = card;
+    if (idx !== -1) state.cards[idx] = mergeIncomingCard(card);
     patchCardsInPlace();
     updateBatchBar();
     if (!skipAutoPrompt) void maybeAutoGenerateCardPrompt(slot);
@@ -1443,7 +1489,7 @@
       try {
         if (typeof App().ClearAllCardImages === 'function') {
           for (const c of state.cards || []) {
-            if (c.status !== 'running') clearPendingCardEdit(c.slot);
+            if (c.status !== 'running') clearPendingCardEdit(c.slot, true);
           }
           const cards = await App().ClearAllCardImages();
           if (cards) {
@@ -1639,7 +1685,7 @@
         const slot = Number(actBtn.dataset.slot);
         try {
           if (act === 'remove-img') {
-            clearPendingCardEdit(slot);
+            clearPendingCardEdit(slot, true);
             await App().RemoveCardImage(slot);
           } else if (act === 'ai-prompt') {
             if (!(state.settings.geminiApiKey || '').trim()) {
@@ -1795,8 +1841,16 @@
     });
 
     // Global Smart Paste (Ctrl+V) for images in Studio Cards view
+    // NEVER intercept Ctrl+V while typing/pasting text inside an INPUT or TEXTAREA (e.g. Shopee titles with inline badge icons)!
     document.addEventListener('paste', async (e) => {
       if (currentNav !== 'studio' || studioSubTab === 'setup') return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+      ) {
+        return;
+      }
       const items = Array.from(e.clipboardData?.items || []);
       const imgItem = items.find((it) => it.type && it.type.startsWith('image/'));
       if (!imgItem) return;

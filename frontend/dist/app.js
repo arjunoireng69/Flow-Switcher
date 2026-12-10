@@ -20,6 +20,81 @@
   let promptEditing = false;
   let promptModeInitialized = false;
   const overrideTimers = new Map();
+  const pendingProductSlots = new Map(); // slot -> latest unsaved productName
+  const pendingPromptSlots = new Map();  // slot -> latest unsaved promptOverride
+  const productEditSeq = new Map();      // slot -> monotonic edit counter
+  const promptEditSeq = new Map();       // slot -> monotonic edit counter
+
+  async function flushProductSave(slot) {
+    slot = Number(slot);
+    clearTimeout(overrideTimers.get(`prod-${slot}`));
+    overrideTimers.delete(`prod-${slot}`);
+    if (!pendingProductSlots.has(slot)) return;
+    const val = pendingProductSlots.get(slot);
+    const seq = productEditSeq.get(slot) || 0;
+    if (typeof App().UpdateCardProductName !== 'function') {
+      pendingProductSlots.delete(slot);
+      return;
+    }
+    try {
+      const updated = await App().UpdateCardProductName(slot, val);
+      if ((productEditSeq.get(slot) || 0) === seq) {
+        pendingProductSlots.delete(slot);
+        if (updated) {
+          const idx = (state.cards || []).findIndex((c) => c.slot === slot);
+          if (idx !== -1) state.cards[idx] = updated;
+        }
+      }
+    } catch {
+      if ((productEditSeq.get(slot) || 0) === seq) {
+        pendingProductSlots.delete(slot);
+      }
+    }
+  }
+
+  async function flushPromptSave(slot) {
+    slot = Number(slot);
+    clearTimeout(overrideTimers.get(slot));
+    overrideTimers.delete(slot);
+    if (!pendingPromptSlots.has(slot)) return;
+    const val = pendingPromptSlots.get(slot);
+    const seq = promptEditSeq.get(slot) || 0;
+    try {
+      const updated = await App().UpdateCardPromptOverride(slot, val);
+      if ((promptEditSeq.get(slot) || 0) === seq) {
+        pendingPromptSlots.delete(slot);
+        if (updated) {
+          const idx = (state.cards || []).findIndex((c) => c.slot === slot);
+          if (idx !== -1) state.cards[idx] = updated;
+        }
+      }
+    } catch {
+      if ((promptEditSeq.get(slot) || 0) === seq) {
+        pendingPromptSlots.delete(slot);
+      }
+    }
+  }
+
+  async function flushAllPendingCardEdits() {
+    const prodSlots = Array.from(pendingProductSlots.keys());
+    const promptSlots = Array.from(pendingPromptSlots.keys());
+    await Promise.all([
+      ...prodSlots.map((s) => flushProductSave(s)),
+      ...promptSlots.map((s) => flushPromptSave(s))
+    ]);
+  }
+
+  function clearPendingCardEdit(slot) {
+    slot = Number(slot);
+    clearTimeout(overrideTimers.get(`prod-${slot}`));
+    overrideTimers.delete(`prod-${slot}`);
+    clearTimeout(overrideTimers.get(slot));
+    overrideTimers.delete(slot);
+    pendingProductSlots.delete(slot);
+    pendingPromptSlots.delete(slot);
+    productEditSeq.set(slot, (productEditSeq.get(slot) || 0) + 1);
+    promptEditSeq.set(slot, (promptEditSeq.get(slot) || 0) + 1);
+  }
 
   function App() {
     return window.go.main.App;
@@ -162,7 +237,24 @@
       renderAccountsPage();
     });
     window.runtime.EventsOn('cards', (cards) => {
-      state.cards = cards || [];
+      const incoming = cards || [];
+      // Preserve any in-flight/unsaved local productName or promptOverride edits so background events NEVER wipe other cards!
+      state.cards = incoming.map((c) => {
+        const merged = { ...c };
+        if (pendingProductSlots.has(c.slot)) {
+          merged.productName = pendingProductSlots.get(c.slot);
+        }
+        if (pendingPromptSlots.has(c.slot)) {
+          merged.promptOverride = pendingPromptSlots.get(c.slot);
+        }
+        if (pendingProductSlots.has(c.slot) || pendingPromptSlots.has(c.slot)) {
+          const base = merged.promptOverride && merged.promptOverride.trim()
+            ? merged.promptOverride
+            : state.settings.masterPrompt || '';
+          merged.prompt = injectProductIntoPrompt(base, merged.productName);
+        }
+        return merged;
+      });
       patchCardsInPlace();
       renderHomeHub();
       renderAccountsPage();
@@ -721,7 +813,7 @@
       }
 
       const prodInp = el.querySelector('[data-role="card-product"]');
-      if (prodInp && document.activeElement !== prodInp) {
+      if (prodInp && document.activeElement !== prodInp && !pendingProductSlots.has(card.slot)) {
         prodInp.value = card.productName || '';
       }
 
@@ -738,7 +830,7 @@
       if (aiBtn) aiBtn.disabled = isBusy || !card.imagePath;
 
       const ta = el.querySelector('[data-role="card-prompt"]');
-      if (document.activeElement !== ta) {
+      if (document.activeElement !== ta && !pendingPromptSlots.has(card.slot)) {
         const effectivePrompt = card.prompt || injectProductIntoPrompt(isOverridden ? card.promptOverride : masterText, card.productName);
         ta.placeholder =
           state.settings.promptMode === 'gemini'
@@ -1350,6 +1442,9 @@
     document.getElementById('btnClearAllImages')?.addEventListener('click', async () => {
       try {
         if (typeof App().ClearAllCardImages === 'function') {
+          for (const c of state.cards || []) {
+            if (c.status !== 'running') clearPendingCardEdit(c.slot);
+          }
           const cards = await App().ClearAllCardImages();
           if (cards) {
             state.cards = cards;
@@ -1395,6 +1490,7 @@
     // Queue actions
     document.getElementById('btnGenerateAll')?.addEventListener('click', async () => {
       try {
+        await flushAllPendingCardEdits();
         await App().StartQueueAll();
       } catch (err) {
         toast(errMsg(err), 'error');
@@ -1543,6 +1639,7 @@
         const slot = Number(actBtn.dataset.slot);
         try {
           if (act === 'remove-img') {
+            clearPendingCardEdit(slot);
             await App().RemoveCardImage(slot);
           } else if (act === 'ai-prompt') {
             if (!(state.settings.geminiApiKey || '').trim()) {
@@ -1565,6 +1662,7 @@
               actBtn.disabled = false;
             }
           } else if (act === 'generate') {
+            await flushAllPendingCardEdits();
             await App().GenerateCard(slot);
           } else if (act === 'cancel') {
             await App().CancelCard(slot);
@@ -1615,6 +1713,8 @@
       if (e.target.matches('[data-role="card-product"]')) {
         const slot = Number(e.target.dataset.slot);
         const val = e.target.value;
+        productEditSeq.set(slot, (productEditSeq.get(slot) || 0) + 1);
+        pendingProductSlots.set(slot, val);
         const card = state.cards.find((c) => c.slot === slot);
         if (card) {
           card.productName = val;
@@ -1629,10 +1729,8 @@
         overrideTimers.set(
           `prod-${slot}`,
           setTimeout(() => {
-            if (typeof App().UpdateCardProductName === 'function') {
-              App().UpdateCardProductName(slot, val).catch(() => {});
-            }
-          }, 300)
+            void flushProductSave(slot);
+          }, 150)
         );
         return;
       }
@@ -1642,13 +1740,28 @@
       const card = state.cards.find((c) => c.slot === slot);
       const masterWithProd = injectProductIntoPrompt(state.settings.masterPrompt || '', card?.productName || '');
       const overrideVal = val.trim() === masterWithProd.trim() ? '' : val;
+      promptEditSeq.set(slot, (promptEditSeq.get(slot) || 0) + 1);
+      pendingPromptSlots.set(slot, overrideVal);
+      if (card) {
+        card.promptOverride = overrideVal;
+        card.prompt = val;
+      }
       clearTimeout(overrideTimers.get(slot));
       overrideTimers.set(
         slot,
         setTimeout(() => {
-          App().UpdateCardPromptOverride(slot, overrideVal).catch(() => {});
-        }, 320)
+          void flushPromptSave(slot);
+        }, 180)
       );
+    });
+
+    // Flush product name / prompt edits immediately when leaving an input box so moving between cards NEVER loses edits
+    grid.addEventListener('focusout', (e) => {
+      if (e.target.matches('[data-role="card-product"]')) {
+        void flushProductSave(Number(e.target.dataset.slot));
+      } else if (e.target.matches('[data-role="card-prompt"]')) {
+        void flushPromptSave(Number(e.target.dataset.slot));
+      }
     });
 
     // Drag & drop (single card or multi-image bulk drop)

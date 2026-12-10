@@ -366,7 +366,6 @@ func (a *App) UpdateCardPromptOverride(slot int, promptOverride string) (interna
 	if err != nil {
 		return internal.Card{}, err
 	}
-	a.emit("cards", a.store.GetCards())
 	return card, nil
 }
 
@@ -377,7 +376,6 @@ func (a *App) UpdateCardProductName(slot int, productName string) (internal.Card
 	if err != nil {
 		return internal.Card{}, err
 	}
-	a.emit("cards", a.store.GetCards())
 	return card, nil
 }
 

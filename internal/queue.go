@@ -43,9 +43,10 @@ type QueueManager struct {
 	runningCancels    map[int]context.CancelFunc
 	busyAccounts      map[string]int          // accountID -> slot
 	slotSeq           map[int]int             // slot -> strictly ordered output sequence (01., 02., 03., ...)
-	failedSeq         map[int]int             // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
-	cardTriedAccounts map[int]map[string]bool // slot -> accounts that already failed/had insufficient credits in this run
-	batchUsage        map[string]*batchAccountUsage
+	failedSeq          map[int]int             // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
+	cardTriedAccounts  map[int]map[string]bool // slot -> accounts that already failed/had insufficient credits in this run
+	creditBlockedUntil map[string]time.Time    // accountID -> temporarily skipped across ALL cards after Flow rejects it for credits
+	batchUsage         map[string]*batchAccountUsage
 	batchStartTime    time.Time
 	stopRequested     bool
 
@@ -67,9 +68,10 @@ func NewQueueManager(store *Store, bm *BrowserManager, flow *FlowAutomation, emi
 		runningCancels:    map[int]context.CancelFunc{},
 		busyAccounts:      map[string]int{},
 		slotSeq:           map[int]int{},
-		failedSeq:         map[int]int{},
-		cardTriedAccounts: map[int]map[string]bool{},
-		batchUsage:        map[string]*batchAccountUsage{},
+		failedSeq:          map[int]int{},
+		cardTriedAccounts:  map[int]map[string]bool{},
+		creditBlockedUntil: map[string]time.Time{},
+		batchUsage:         map[string]*batchAccountUsage{},
 	}
 }
 
@@ -201,8 +203,14 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 	hasBusyEligible := false
 	prefersPro := card.Model == "omniflash-1.2" && card.DownloadUpscale
 
+	now := time.Now()
+	isCreditBlocked := func(id string) bool {
+		until, ok := qm.creditBlockedUntil[id]
+		return ok && now.Before(until)
+	}
+
 	isEligible := func(a Account) bool {
-		if tried[a.ID] {
+		if tried[a.ID] || isCreditBlocked(a.ID) {
 			return false
 		}
 		if settings.Mode == "live" && a.Status != "logged_in" {
@@ -281,7 +289,7 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		var fallbackCands []Account
 		for _, a := range accounts {
 			need := effectiveCostForAccount(card, a)
-			if tried[a.ID] || (a.CreditsSynced && a.Credits < need) || (!a.CreditsSynced && a.Credits > 0 && a.Credits < need) {
+			if tried[a.ID] || isCreditBlocked(a.ID) || (a.CreditsSynced && a.Credits < need) || (!a.CreditsSynced && a.Credits > 0 && a.Credits < need) {
 				continue
 			}
 			if qm.busyAccounts[a.ID] != 0 {
@@ -329,6 +337,17 @@ func (qm *QueueManager) ClearFailedSeq(slot int) {
 	qm.mu.Lock()
 	delete(qm.failedSeq, slot)
 	delete(qm.cardTriedAccounts, slot)
+	qm.mu.Unlock()
+}
+
+// ClearAccountCreditBlock lifts the temporary batch credit-exhaustion skip for an account (e.g. after manual Sync or Edit).
+func (qm *QueueManager) ClearAccountCreditBlock(accountID string) {
+	qm.mu.Lock()
+	if accountID == "" {
+		qm.creditBlockedUntil = map[string]time.Time{}
+	} else {
+		delete(qm.creditBlockedUntil, accountID)
+	}
 	qm.mu.Unlock()
 }
 
@@ -786,7 +805,7 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 				time.Sleep(gap)
 			}
 		}
-		aiProduct, aiPrompt, gErr := qm.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio)
+		aiProduct, aiPrompt, gErr := qm.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio, card.ProductName)
 		qm.lastGeminiCall = time.Now()
 		qm.geminiMu.Unlock()
 
@@ -865,7 +884,8 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 	creditsBefore := acc.Credits
 	wasSyncedBefore := acc.CreditsSynced
 
-	for attempt := 0; attempt < 10; attempt++ {
+	genericErrSwitches := 0
+	for attempt := 0; attempt < 16; attempt++ {
 		creditsBefore = acc.Credits
 		wasSyncedBefore = acc.CreditsSynced
 		_, _ = qm.store.UpdateCard(slot, func(c *Card) {
@@ -922,17 +942,32 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 
 		// Auto-switch to another highest-credit account on ANY account/render/upload/timeout/credit error
 		// (never switch if user explicitly canceled or stopped the queue).
+		// Always allow auto-switch when AutoRotateAccount is enabled OR when the card dropdown is set to "Auto-Switch Kredit".
 		qm.mu.Lock()
 		stopped := qm.stopRequested
 		qm.mu.Unlock()
-		if err != nil && !errors.Is(err, ErrEmptyPrompt) && ctx.Err() == nil && !stopped && settings.AutoRotateAccount && attempt < 5 {
+		canAutoSwitch := settings.AutoRotateAccount || card.AccountID == "" || card.AccountID == "auto"
+		if err != nil && !errors.Is(err, ErrEmptyPrompt) && ctx.Err() == nil && !stopped && canAutoSwitch {
+			isCreditErr := errors.Is(err, ErrInsufficientCredits)
+			if !isCreditErr {
+				genericErrSwitches++
+				if genericErrSwitches > 5 {
+					err = fmt.Errorf("%v (sudah dicoba di %d akun berbeda)", err, len(triedAccounts))
+					break
+				}
+			} else {
+				// Block this account across ALL cards for 15 minutes so other cards skip it immediately without wasting time!
+				qm.mu.Lock()
+				qm.creditBlockedUntil[acc.ID] = time.Now().Add(15 * time.Minute)
+				qm.mu.Unlock()
+			}
 			if settings.Mode == "live" && qm.bm != nil && !acc.IsVirtual {
 				qm.bm.CloseChromeOnly(acc.ID)
 			}
-			if errors.Is(err, ErrInsufficientCredits) {
+			if isCreditErr {
 				qm.emit("log", LogEntry{
 					Level:   "warn",
-					Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kehabisan kredit di Flow — otomatis pindah ke akun lain (kredit terbanyak) untuk Kartu #%d...`, acc.Name, slot),
+					Message: fmt.Sprintf(`[AUTO-SWITCH] "%s" kredit tidak cukup di Flow (di-skip otomatis) — pindah ke akun kredit terbanyak untuk Kartu #%d...`, acc.Name, slot),
 				})
 			} else {
 				qm.emit("log", LogEntry{

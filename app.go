@@ -180,6 +180,7 @@ func (a *App) UpdateAccount(id string, in AccountInput) (internal.Account, error
 	if err != nil {
 		return internal.Account{}, err
 	}
+	a.queue.ClearAccountCreditBlock(id)
 	a.emit("accounts", a.store.GetAccounts())
 	return acc, nil
 }
@@ -220,11 +221,13 @@ func (a *App) CheckAccount(id string) (internal.SessionCheckResult, error) {
 		a.emit("log", internal.LogEntry{Level: "error", Message: err.Error()})
 		return internal.SessionCheckResult{}, err
 	}
+	a.queue.ClearAccountCreditBlock(id)
 	return res, nil
 }
 
 // SyncAllAccounts silently syncs email, live credits, and credit reset date for ALL accounts sequentially.
 func (a *App) SyncAllAccounts() int {
+	a.queue.ClearAccountCreditBlock("")
 	accounts := a.store.GetAccounts()
 	activeID := a.store.GetActiveAccountID()
 	synced := 0
@@ -450,10 +453,11 @@ func (a *App) PickCardImagesBulk() ([]internal.Card, error) {
 			c.ImagePath = fullPath
 			c.ImageURL = mediaURL
 			c.ImageName = fileName
-			if autoProd != "" {
+			// Preserve product name if the user already filled it BEFORE uploading the image!
+			if prevHadVideo {
 				c.ProductName = autoProd
-			} else if prevHadVideo {
-				c.ProductName = ""
+			} else if strings.TrimSpace(c.ProductName) == "" && autoProd != "" {
+				c.ProductName = autoProd
 			}
 			// New image loaded -> reset previous completed/error render state so Generate All includes this card!
 			c.Status = "idle"
@@ -509,10 +513,11 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 		} else {
 			c.ImageName = storedName
 		}
-		if autoProd != "" {
+		// Preserve product name if the user already filled it BEFORE pasting/uploading the image!
+		if prevHadVideo {
 			c.ProductName = autoProd
-		} else if prevHadVideo {
-			c.ProductName = ""
+		} else if strings.TrimSpace(c.ProductName) == "" && autoProd != "" {
+			c.ProductName = autoProd
 		}
 		// New image uploaded/pasted -> clear previous completed/error state so Generate All renders it cleanly!
 		c.Status = "idle"
@@ -667,7 +672,7 @@ func (a *App) GenerateCardPromptAI(slot int) (internal.Card, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	productName, promptText, err := a.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio)
+	productName, promptText, err := a.gemini.GenerateProductAndPromptForImage(ctx, settings, card.ImagePath, card.Duration, card.AspectRatio, card.ProductName)
 	if err != nil {
 		a.emit("log", internal.LogEntry{Level: "error", Message: fmt.Sprintf("[Gemini] Kartu #%d gagal: %v", slot, err)})
 		return internal.Card{}, err

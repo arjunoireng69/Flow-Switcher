@@ -35,6 +35,12 @@ func TestGeminiGeneratePromptAndRetry(t *testing.T) {
 		if len(req.Contents) == 0 || len(req.Contents[0].Parts) < 2 || req.Contents[0].Parts[0].InlineData == nil {
 			t.Errorf("expected inline image data in request parts")
 		}
+		if !strings.Contains(req.Contents[0].Parts[1].Text, "Hydrating Glow Serum") {
+			t.Errorf("expected user product hint in Gemini prompt text, got: %q", req.Contents[0].Parts[1].Text)
+		}
+		if strings.Contains(strings.ToLower(req.Contents[0].Parts[1].Text), "mall inline badge") {
+			t.Errorf("expected Shopee badge noise stripped from product hint, got: %q", req.Contents[0].Parts[1].Text)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"PRODUCT: Hydrating Glow Serum\nPROMPT: Slow vertical handheld push-in toward the skincare bottle in soft morning daylight, gentle subtle hand turn showing glossy label details."}]}}]}`))
 	}))
@@ -56,7 +62,7 @@ func TestGeminiGeneratePromptAndRetry(t *testing.T) {
 		GeminiStyle:    "ugc",
 	}
 
-	prod, out, err := gc.GenerateProductAndPromptForImage(context.Background(), st, imgPath, 10, "9:16")
+	prod, out, err := gc.GenerateProductAndPromptForImage(context.Background(), st, imgPath, 10, "9:16", "mall inline badge Hydrating Glow Serum 50ml")
 	if err != nil {
 		t.Fatalf("GenerateProductAndPromptForImage failed: %v", err)
 	}

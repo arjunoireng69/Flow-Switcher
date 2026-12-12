@@ -211,6 +211,14 @@ func TestAlignPromptWithCardSettings(t *testing.T) {
 	if !strings.Contains(gotPort, "9:16") || !strings.Contains(gotPort, "10-second") || !strings.Contains(strings.ToLower(gotPort), "portrait") {
 		t.Fatalf("unexpected portrait alignment: %q", gotPort)
 	}
+	gotNo4K := alignPromptWithCardSettings("Vertical 9:16 cinematic product commercial, 10 seconds, ultra-sharp 4K, 8K UHD, 1080p lighting", Card{AspectRatio: "9:16", Duration: 10})
+	low := strings.ToLower(gotNo4K)
+	if strings.Contains(low, "4k") || strings.Contains(low, "8k") || strings.Contains(low, "uhd") || strings.Contains(low, "1080p") {
+		t.Fatalf("expected conflicting resolution tokens stripped so Flow Agent doesn't stall asking for 720p, got %q", gotNo4K)
+	}
+	if !strings.Contains(low, "high-definition") {
+		t.Fatalf("expected clean high-definition replacement, got %q", gotNo4K)
+	}
 }
 
 func TestProVsNonProCreditRouting(t *testing.T) {
@@ -547,5 +555,87 @@ func TestHighestCreditsPrioritySkipLowAndAutoSwitchOnAnyError(t *testing.T) {
 	}
 	if c1.UsedAccountName != "med@example.com" {
 		t.Fatalf("expected final used account med@example.com, got %q", c1.UsedAccountName)
+	}
+}
+
+func TestCreditErrorDetectionAndBatchAccountSkip(t *testing.T) {
+	for _, sample := range []string{
+		"You can upgrade or get more credits to continue.",
+		"Sorry, you don't have enough credits for this generation.",
+		"Kredit Anda tidak cukup untuk membuat video ini.",
+		"Upgrade untuk melanjutkan.",
+	} {
+		if !isCreditErrorText(sample) {
+			t.Fatalf("expected isCreditErrorText(%q) == true", sample)
+		}
+	}
+	if isCreditErrorText("Would you like to generate it at 720p instead?") {
+		t.Fatalf("expected normal confirmation question NOT to match credit error")
+	}
+
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	staleHigh := store.AddAccount("Stale High", "stale@example.com", 1000, "")
+	goodAcc := store.AddAccount("Good Acc", "good@example.com", 500, "")
+	for _, id := range []string{staleHigh.ID, goodAcc.ID} {
+		_, _ = store.UpdateAccount(id, func(a *Account) {
+			a.Status = "logged_in"
+			a.PlanTier = "pro"
+			a.CreditsSynced = true
+		})
+	}
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoDownload = true
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img1 := writeDummyTestImage(t, tmp, "Shoe.png")
+	img2 := writeDummyTestImage(t, tmp, "Mat.png")
+	_, _ = store.UpdateCard(1, func(c *Card) { c.ImagePath = img1; c.ProductName = "Shoe" })
+	_, _ = store.UpdateCard(2, func(c *Card) { c.ImagePath = img2; c.ProductName = "Mat" })
+
+	staleHits := 0
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		if acc.Name == "stale@example.com" {
+			staleHits++
+			return GenerationResult{}, fmt.Errorf("%w: You can upgrade or get more credits to continue.", ErrInsufficientCredits)
+		}
+		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
+		_ = os.WriteFile(outPath, []byte("fake-mp4"), 0o644)
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 11}, nil
+	}
+
+	if _, err := qm.EnqueueAllSequential(); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		c2, _ := store.GetCard(2)
+		if !qm.GetStatus().IsRunning && c1.Status == "completed" && c2.Status == "completed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if staleHits != 1 {
+		t.Fatalf("expected stale@example.com tried ONCE then globally skipped by Card 2, got %d hits", staleHits)
+	}
+	c1, _ := store.GetCard(1)
+	c2, _ := store.GetCard(2)
+	if c1.Status != "completed" || c2.Status != "completed" {
+		t.Fatalf("expected both cards completed, got c1=%s c2=%s", c1.Status, c2.Status)
+	}
+	if c1.UsedAccountName != "good@example.com" || c2.UsedAccountName != "good@example.com" {
+		t.Fatalf("expected both cards to use good@example.com, got c1=%s c2=%s", c1.UsedAccountName, c2.UsedAccountName)
 	}
 }

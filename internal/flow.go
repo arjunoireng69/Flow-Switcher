@@ -43,8 +43,41 @@ var (
 	reVertWord     = regexp.MustCompile(`(?i)\b(vertical|portrait|potret)\b`)
 	reHorizWord    = regexp.MustCompile(`(?i)\b(horizontal|landscape|widescreen|lanskap)\b`)
 	reDurationWord = regexp.MustCompile(`(?i)\b(\d{1,2})\s*[- ]?(seconds?|sec|dtk|detik)\b`)
+	reConflictRes  = regexp.MustCompile(`(?i)\b(4k|8k|uhd|ultra\s*hd|2160p|1080p|full\s*hd)\b`)
 	reLeadingSeq   = regexp.MustCompile(`^(\d{1,4})[.\s_-]+`)
 )
+
+// isCreditErrorText detects English or Indonesian Google Flow messages indicating insufficient credits / upgrade required.
+func isCreditErrorText(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"get more credits",
+		"more credits to continue",
+		"upgrade or get more credits",
+		"upgrade to continue",
+		"don't have enough credits",
+		"do not have enough credits",
+		"not enough credits",
+		"insufficient credits",
+		"out of credits",
+		"no credits left",
+		"kredit tidak cukup",
+		"kredit anda tidak cukup",
+		"tidak memiliki cukup kredit",
+		"kredit habis",
+		"tambah kredit",
+		"beli kredit",
+		"upgrade untuk melanjutkan",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
 
 // alignPromptWithCardSettings keeps prompt orientation & duration cues aligned with the card's active Flow settings.
 func alignPromptWithCardSettings(prompt string, card Card) string {
@@ -77,6 +110,9 @@ func alignPromptWithCardSettings(prompt string, card Card) string {
 			}
 		})
 	}
+	// Rewrite resolution keywords like "4K" / "8K" / "1080p" that cause Google Flow Agent to pause and ask
+	// "Would you like to generate it at 720p instead?" instead of rendering immediately!
+	p = reConflictRes.ReplaceAllString(p, "high-definition")
 	return strings.Join(strings.Fields(p), " ")
 }
 
@@ -1509,10 +1545,23 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 					const bodyText = document.body ? document.body.innerText : '';
 					const low = bodyText.toLowerCase();
-					// Look for upload percentage badge (0..99 or 100 percent) on the canvas/cards
-					const pctMatch = bodyText.match(/\b(\d{1,3})%%/);
-					const uploadPct = pctMatch ? pctMatch[1] + '%%' : '';
-					const hasActivePct = Boolean(pctMatch && parseInt(pctMatch[1], 10) < 100);
+					// Look ONLY for standalone upload percentage badge ("0%%".."100%%") on a media card/overlay,
+					// NEVER matching stray "20%%" in zoom buttons, prompt text, or product names!
+					let uploadPct = '';
+					let uploadPctNum = -1;
+					for (const el of Array.from(document.querySelectorAll('div, span'))) {
+						if (el.children.length > 0) continue;
+						const txt = (el.textContent || '').trim();
+						const m = txt.match(/^(\d{1,3})%%$/);
+						if (!m) continue;
+						const r0 = el.getBoundingClientRect();
+						if (r0.width <= 0 || r0.height <= 0 || r0.top < 60 || r0.bottom > window.innerHeight - 50) continue;
+						if (el.closest('button, [role="button"], header, nav, footer, textarea, input')) continue;
+						uploadPct = txt;
+						uploadPctNum = parseInt(m[1], 10);
+						break;
+					}
+					const hasActivePct = uploadPctNum >= 0 && uploadPctNum < 100;
 					const hasSpinner = Boolean(document.querySelector('[role="progressbar"], .spinner, svg.animate-spin')) ||
 						low.includes('mengunggah') || low.includes('uploading');
 					// Still uploading if active <100 percent badge, spinner, OR attachment chip exists without loaded sharp <img> yet
@@ -1766,8 +1815,16 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	for time.Now().Before(uploadWaitEnd) {
 		var pctNow string
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-			const m = (document.body ? document.body.innerText : '').match(/\b(\d{1,2})%/);
-			return m ? m[1] + '%' : '';
+			for (const el of Array.from(document.querySelectorAll('div, span'))) {
+				if (el.children.length > 0) continue;
+				const txt = (el.textContent || '').trim();
+				if (!/^\d{1,2}%$/.test(txt)) continue;
+				const r0 = el.getBoundingClientRect();
+				if (r0.width <= 0 || r0.height <= 0 || r0.top < 60 || r0.bottom > window.innerHeight - 50) continue;
+				if (el.closest('button, [role="button"], header, nav, footer, textarea, input')) continue;
+				return txt;
+			}
+			return '';
 		})()`, &pctNow))
 		if pctNow == "" {
 			break
@@ -2019,18 +2076,23 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 	const flowErrorMatchJS = `
 		const isFlowErrorLine = (l) => {
-			if (!l || l.length > 180) return false;
+			if (!l || l.length > 360) return false;
 			const low = l.toLowerCase();
 			return low.includes('terjadi error') || low.includes('terjadi kesalahan') ||
 				low.includes('something went wrong') || low.includes('gagal membuat') ||
 				low.includes('failed to generate') || low.includes('generation failed') ||
 				low.includes('unable to generate') || low.includes('tidak dapat membuat') ||
-				low.includes('kredit tidak cukup') || low.includes('not enough credits') ||
+				low.includes('kredit tidak cukup') || low.includes('kredit anda tidak cukup') ||
+				low.includes('tidak memiliki cukup kredit') || low.includes('not enough credits') ||
+				low.includes('don\'t have enough credits') || low.includes('do not have enough credits') ||
 				low.includes('insufficient credits') || low.includes('kredit habis') ||
-				low.includes('out of credits') || low.includes('melanggar kebijakan') ||
-				low.includes('violates') || low.includes('gagal mengunggah') ||
-				low.includes('upload failed') || low.includes('quota exceeded') ||
-				low.includes('limit reached') || low.includes('batas tercapai') ||
+				low.includes('out of credits') || low.includes('get more credits') ||
+				low.includes('more credits to continue') || low.includes('upgrade or get more credits') ||
+				low.includes('tambah kredit') || low.includes('beli kredit') ||
+				low.includes('melanggar kebijakan') || low.includes('violates') ||
+				low.includes('gagal mengunggah') || low.includes('upload failed') ||
+				low.includes('quota exceeded') || low.includes('limit reached') ||
+				low.includes('batas tercapai') ||
 				low === 'coba lagi' || low === 'try again' ||
 				low.startsWith('error terjadi error') || low.endsWith('terjadi error. coba lagi.');
 		};
@@ -2247,6 +2309,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			FlowPct            string   `json:"flowPct"`
 			AgentStillRunning  bool     `json:"agentStillRunning"`
 			AgentStartedRender bool     `json:"agentStartedRender"`
+			AgentAskingConfirm bool     `json:"agentAskingConfirm"`
+			AgentTail          string   `json:"agentTail"`
 			ErrorBanner        string   `json:"errorBanner"`
 			ErrorCount         int      `json:"errorCount"`
 		}
@@ -2257,17 +2321,25 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				.map(v => v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '')
 				.filter(Boolean);
 			const bodyText = document.body ? document.body.innerText : '';
-			const lowBody = bodyText.toLowerCase();
 			const thumbUpCount = (bodyText.match(/\bthumb_up\b/gi) || []).length;
-			const tailText = bodyText.slice(Math.max(0, bodyText.length - 360));
+			const tailText = bodyText.slice(Math.max(0, bodyText.length - 420));
 			const lowTail = tailText.toLowerCase();
 			const agentStillRunning = tailText.includes('Hentikan') || /\bstop\b/i.test(tailText.slice(Math.max(0, tailText.length - 180)));
 			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') || lowTail.includes('sedang membuat') || lowTail.includes('generating your');
+			const agentAskingConfirm = !agentStillRunning && (
+				lowTail.includes('would you like') || lowTail.includes('instead?') ||
+				lowTail.includes('shall i') || lowTail.includes('do you want') ||
+				lowTail.includes('proceed?') || lowTail.includes('continue?') ||
+				lowTail.includes('apakah anda ingin') || lowTail.includes('ingin saya') ||
+				lowTail.includes('lanjutkan?')
+			);
 
-			// Inspect every play_circle card in the main media grid:
+			// Inspect every play_circle card & rendering tile in the LEFT media grid:
 			// distinguish FINISHED cards (sharp <img>/<video>, no %%) vs GENERATING cards (blurred grey box / shows 0%%..99%%)!
+			// NEVER read stray percentages (like canvas zoom "20%%" or prompt text) from document.body!
 			const finishedSet = new Set();
 			const generatingSet = new Set();
+			let flowPct = '';
 			for (const v of Array.from(document.querySelectorAll('video'))) {
 				const r = v.getBoundingClientRect();
 				if (r.width > 80 && r.height > 80 && r.top > 50 && r.left < window.innerWidth * 0.68) {
@@ -2285,15 +2357,40 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					const r = cur.getBoundingClientRect();
 					if (r.width >= 100 && r.height >= 100 && r.width <= 720 && r.height <= 800) {
 						const cardTxt = cur.innerText || '';
-						const hasPct = /\b\d{1,3}%%/.test(cardTxt);
-						if (!hasPct) {
+						const pm = cardTxt.match(/\b(\d{1,3})%%/);
+						if (!pm) {
 							finishedSet.add(cur);
 						} else {
 							generatingSet.add(cur);
+							if (!flowPct) flowPct = pm[1] + '%%';
 						}
 						break;
 					}
 					cur = cur.parentElement;
+				}
+			}
+			// Also detect rendering tile in the left media workspace that shows a standalone "XX%%" badge BEFORE play_circle appears
+			// (strictly inside a large card >= 100x100 on the left side, NEVER zoom controls, toolbar buttons, or chat text!)
+			if (!flowPct) {
+				for (const el of Array.from(document.querySelectorAll('div, span'))) {
+					if (el.children.length > 0) continue;
+					const txt = (el.textContent || '').trim();
+					if (!/^\d{1,2}%%$/.test(txt)) continue;
+					const r0 = el.getBoundingClientRect();
+					if (r0.width <= 0 || r0.height <= 0 || r0.top < 70 || r0.bottom > window.innerHeight - 60 || r0.left >= window.innerWidth * 0.66) continue;
+					// Exclude zoom/toolbar controls (small button ancestors or near bottom toolbar)
+					if (el.closest('button, [role="button"], header, nav, footer, textarea, input')) continue;
+					let cur = el.parentElement;
+					for (let i = 0; i < 6 && cur; i++) {
+						const r = cur.getBoundingClientRect();
+						if (r.width >= 110 && r.height >= 110 && r.width <= 720 && r.height <= 800) {
+							generatingSet.add(cur);
+							flowPct = txt;
+							break;
+						}
+						cur = cur.parentElement;
+					}
+					if (flowPct) break;
 				}
 			}
 			const playCards = finishedSet.size;
@@ -2302,22 +2399,52 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
 				return t.includes('download') || t.includes('unduh');
 			}).length;
-			const pctMatch = bodyText.match(/\b(\d{1,3})%%/);
-			const flowPct = pctMatch ? pctMatch[1] + '%%' : '';
 			const errLines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine);
 			const errorBanner = errLines.length > 0 ? errLines[errLines.length - 1] : '';
-			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, errorBanner, errorCount: errLines.length };
+			const agentTail = tailText.replace(/\s+/g, ' ').trim().slice(-200);
+			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length };
 		})()`, flowErrorMatchJS), &pollState))
 
-		// If Mode B Flow Agent stopped to ask a clarifying question or waits after a radio option is checked
-		// instead of rendering video, automatically reply to confirm & start generation immediately (up to 3x)!
+		// ALWAYS check credit errors & Flow error banners BEFORE autoReply so we NEVER reply to an out-of-credits or errored account!
+		if isCreditErrorText(pollState.AgentTail) || (pollState.ErrorBanner != "" && isCreditErrorText(pollState.ErrorBanner)) {
+			errMsg := pollState.ErrorBanner
+			if errMsg == "" {
+				errMsg = "You can upgrade or get more credits to continue."
+			}
+			// Sync real remaining credits if readable (e.g. 20 cr < 30 cr Mode B cost), otherwise set 0 so user sees accurate status.
+			if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive {
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+					a.Credits = liveCr
+					a.CreditsSynced = true
+				})
+			} else {
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+					a.Credits = 0
+					a.CreditsSynced = true
+				})
+			}
+			fa.emit("accounts", fa.store.GetAccounts())
+			fa.bm.CloseChromeOnly(acc.ID)
+			return GenerationResult{}, fmt.Errorf(`%w: %s`, ErrInsufficientCredits, errMsg)
+		}
+
+		if pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount {
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), pollState.ErrorBanner),
+			})
+			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", pollState.ErrorBanner)
+		}
+
+		// If Mode B Flow Agent stopped to ask a clarifying question (e.g. "Would you like to generate it at 720p instead?")
+		// or waits after a radio option is checked instead of rendering video, automatically reply to confirm & start immediately!
 		// NEVER auto-reply if Flow already started generating a video card on the left!
-		if autoReplyCount < 3 && elapsed >= 6*time.Second &&
-			(lastAutoReplyAt.IsZero() || time.Since(lastAutoReplyAt) >= 12*time.Second) &&
-			pollState.ThumbUpCount > existingThumbCount &&
+		shouldAutoReply := pollState.AgentAskingConfirm || (pollState.ThumbUpCount > existingThumbCount && !pollState.AgentStartedRender)
+		if autoReplyCount < 3 && elapsed >= 4*time.Second &&
+			(lastAutoReplyAt.IsZero() || time.Since(lastAutoReplyAt) >= 10*time.Second) &&
+			shouldAutoReply &&
 			pollState.FlowPct == "" &&
 			pollState.GeneratingCards == 0 &&
-			!pollState.AgentStartedRender &&
 			!pollState.AgentStillRunning &&
 			pollState.PlayCards <= existingPlayCards &&
 			foundVideoSrc == "" {
@@ -2326,7 +2453,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			existingThumbCount = pollState.ThumbUpCount
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Agen Flow menunggu konfirmasi (%d/3) → mengirim instruksi otomatis untuk langsung buat video...", autoReplyCount),
+				Message: fmt.Sprintf("[FLOW] Agen Flow meminta konfirmasi (%d/3) → menjawab otomatis untuk langsung render! (%s)", autoReplyCount, pollState.AgentTail),
 			})
 			pFlow := PresetByID(card.Model)
 			modelShort := pFlow.Label
@@ -2341,7 +2468,14 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			if activeDur <= 0 {
 				activeDur = pFlow.DefaultDuration
 			}
-			followUp := fmt.Sprintf("Yes, proceed using %s (%ds, %s, %s, 1 output, %d credits) based on the uploaded product image. Generate the video immediately without asking further questions.", modelShort, activeDur, activeRatio, pFlow.RenderResolution, pFlow.RenderCredits)
+			// If Flow explicitly asked "Would you like to generate it at 720p instead?", accept cleanly so it starts rendering immediately!
+			lowAgentTail := strings.ToLower(pollState.AgentTail)
+			var followUp string
+			if strings.Contains(lowAgentTail, "instead") || strings.Contains(lowAgentTail, "720p") {
+				followUp = fmt.Sprintf("Yes, please proceed and generate the %ds %s video immediately using %s (1 output) based on the uploaded reference image. Do not ask further questions.", activeDur, activeRatio, modelShort)
+			} else {
+				followUp = fmt.Sprintf("Yes, proceed immediately and generate the %ds %s video using %s (1 output) based on the uploaded product image. Do not ask any further questions.", activeDur, activeRatio, modelShort)
+			}
 			var fPos struct {
 				Found bool    `json:"found"`
 				X     float64 `json:"x"`
@@ -2382,26 +2516,6 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 		}
 
-		if pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount {
-			lowErr := strings.ToLower(pollState.ErrorBanner)
-			if strings.Contains(lowErr, "kredit tidak cukup") || strings.Contains(lowErr, "not enough credits") ||
-				strings.Contains(lowErr, "insufficient credits") || strings.Contains(lowErr, "kredit habis") ||
-				strings.Contains(lowErr, "out of credits") {
-				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
-					a.Credits = 0
-					a.CreditsSynced = true
-				})
-				fa.emit("accounts", fa.store.GetAccounts())
-				fa.bm.CloseChromeOnly(acc.ID)
-				return GenerationResult{}, fmt.Errorf(`%w: %s`, ErrInsufficientCredits, pollState.ErrorBanner)
-			}
-			fa.emit("log", LogEntry{
-				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), pollState.ErrorBanner),
-			})
-			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", pollState.ErrorBanner)
-		}
-
 		for _, src := range pollState.Videos {
 			if !existingVideos[src] {
 				foundVideoSrc = src
@@ -2417,9 +2531,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 		}
 
-		// Early stall/stuck detection:
-		// 1) No render started at all (video=0, done=0, gen=0, pct="") for >50s -> fail fast & switch account!
-		if !sawRenderPct && elapsed >= noProgressStallLimit &&
+		// Reset stall clock if autoReply just sent a confirmation so Flow gets fresh time to start rendering!
+		if !lastAutoReplyAt.IsZero() && time.Since(lastAutoReplyAt) < 25*time.Second {
+			// Give Flow up to 25s after our confirmation reply before declaring no-progress stall
+		} else if !sawRenderPct && elapsed >= noProgressStallLimit &&
 			pollState.GeneratingCards == 0 &&
 			pollState.FlowPct == "" &&
 			pollState.PlayCards <= existingPlayCards &&
@@ -2427,27 +2542,26 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			!pollState.AgentStillRunning {
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Render tidak berjalan setelah %d detik (gen=0, done=%d) — langsung switch ke akun lain...", int(elapsed.Seconds()), pollState.PlayCards),
+				Message: fmt.Sprintf("[FLOW] Render tidak berjalan setelah %d detik (gen=0, done=%d) — menghentikan percobaan di akun ini...", int(elapsed.Seconds()), pollState.PlayCards),
 			})
-			return GenerationResult{}, fmt.Errorf("Render Flow macet/tidak dimulai setelah %d detik", int(elapsed.Seconds()))
+			return GenerationResult{}, fmt.Errorf("Render Flow tidak dimulai setelah %d detik (kemungkinan akun terkendala / menunggu konfirmasi)", int(elapsed.Seconds()))
 		}
-		// 2) Render started but percentage froze without moving for >105s -> fail fast & switch account!
-		if sawRenderPct && lastSeenPct != "" && time.Since(lastPctChangeAt) >= frozenPctStallLimit &&
+		// 2) Render started on a real card (generatingCards > 0) but percentage froze without moving for >105s -> fail fast!
+		if sawRenderPct && pollState.GeneratingCards > 0 && lastSeenPct != "" && time.Since(lastPctChangeAt) >= frozenPctStallLimit &&
 			pollState.PlayCards <= existingPlayCards && foundVideoSrc == "" {
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Render macet di %s selama %d detik — langsung switch ke akun lain...", lastSeenPct, int(time.Since(lastPctChangeAt).Seconds())),
+				Message: fmt.Sprintf("[FLOW] Render macet di %s selama %d detik — menghentikan percobaan di akun ini...", lastSeenPct, int(time.Since(lastPctChangeAt).Seconds())),
 			})
 			return GenerationResult{}, fmt.Errorf("Render Flow macet di %s terlalu lama", lastSeenPct)
 		}
 
 		// Mark finished when:
 		// 1) A real new MP4 URL was captured, OR
-		// 2) A new main-grid video card has NO "%" badge (generatingCards == 0, flowPct == "", !agentStillRunning),
+		// 2) A new main-grid video card has NO generating spinner/badge (generatingCards == 0, !agentStillRunning),
 		//    confirmed for 2 consecutive polls AFTER either watching render "%" finish (sawRenderPct) OR >= 32s elapsed!
 		readyByCard := pollState.PlayCards > existingPlayCards &&
 			pollState.GeneratingCards == 0 &&
-			pollState.FlowPct == "" &&
 			!pollState.AgentStillRunning &&
 			(sawRenderPct || elapsed >= 32*time.Second)
 

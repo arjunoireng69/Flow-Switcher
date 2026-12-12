@@ -95,6 +95,50 @@
     return document.querySelector(`.scene-card[data-slot="${Number(slot)}"] [data-role="card-product"]`);
   }
 
+  function setFocusedCardVisual(slot) {
+    focusedSlot = slot ? Number(slot) : null;
+    document.querySelectorAll('.scene-card').forEach((c) => {
+      c.classList.toggle('focused-paste', focusedSlot !== null && Number(c.dataset.slot) === focusedSlot);
+    });
+  }
+
+  function focusCardImageZone(slot) {
+    slot = Number(slot);
+    setFocusedCardVisual(slot);
+    const dz = document.querySelector(`.scene-card[data-slot="${slot}"] [data-role="drop-zone"]`);
+    if (dz) dz.focus();
+  }
+
+  function focusCardProductInput(slot) {
+    slot = Number(slot);
+    setFocusedCardVisual(slot);
+    const inp = getDomProductInput(slot);
+    if (inp) {
+      inp.focus();
+      if (inp.value) {
+        try {
+          inp.setSelectionRange(0, inp.value.length);
+        } catch {}
+      }
+    }
+  }
+
+  function findNextEmptyCardSlot(afterSlot) {
+    const cards = state.cards || [];
+    const cur = Number(afterSlot) || 0;
+    const ahead = cards.find((c) => c.slot > cur && !c.imageUrl);
+    if (ahead) return ahead.slot;
+    const anyEmpty = cards.find((c) => c.slot !== cur && !c.imageUrl);
+    return anyEmpty ? anyEmpty.slot : null;
+  }
+
+  function focusFirstEmptyCardProduct() {
+    const firstEmpty = (state.cards || []).find((c) => !c.imageUrl);
+    if (firstEmpty) {
+      focusCardProductInput(firstEmpty.slot);
+    }
+  }
+
   // Merge an incoming card from backend without EVER clobbering user-typed product names or prompts!
   function mergeIncomingCard(c) {
     if (!c) return c;
@@ -105,8 +149,8 @@
 
     if (pendingProductSlots.has(slot)) {
       merged.productName = pendingProductSlots.get(slot);
-    } else if (merged.imagePath && !String(merged.productName || '').trim() && domProdVal.trim()) {
-      // Card still has an image and user already has text in the product box -> NEVER wipe it! Re-sync to backend!
+    } else if (!String(merged.productName || '').trim() && domProdVal.trim()) {
+      // User already typed/pasted a product name (even before uploading the image!) -> NEVER wipe it! Re-sync to backend!
       merged.productName = domProdVal;
       pendingProductSlots.set(slot, domProdVal);
       productEditSeq.set(slot, (productEditSeq.get(slot) || 0) + 1);
@@ -203,6 +247,14 @@
       applyStudioSubTabUI();
       patchCardsInPlace();
       updateBatchBar();
+      if (studioSubTab !== 'setup') {
+        setTimeout(() => {
+          const ae = document.activeElement;
+          if (!ae || ae === document.body || !document.getElementById('cardsGrid')?.contains(ae)) {
+            focusFirstEmptyCardProduct();
+          }
+        }, 40);
+      }
     }
   }
 
@@ -852,8 +904,8 @@
       const prodInp = el.querySelector('[data-role="card-product"]');
       if (prodInp && document.activeElement !== prodInp && !pendingProductSlots.has(card.slot)) {
         const nextProd = card.productName || '';
-        // Only overwrite DOM with empty string if the card's image was explicitly removed; never wipe a user-filled product name!
-        if (nextProd !== '' || !card.imagePath) {
+        // Never wipe a user-filled product name (even before image is uploaded!); only clear via explicit X / Trash buttons!
+        if (nextProd !== '') {
           prodInp.value = nextProd;
         }
       }
@@ -1060,13 +1112,25 @@
   }
 
   async function uploadImageToCard(slot, file, skipAutoPrompt = false) {
+    // Save any typed/pasted product name on this card BEFORE uploading the image so Go keeps it!
+    await flushProductSave(slot);
     const b64 = await fileToBase64(file);
     const card = await App().UploadCardImage(Number(slot), file.name || `paste_${Date.now()}.png`, b64);
     const idx = state.cards.findIndex((c) => c.slot === Number(slot));
     if (idx !== -1) state.cards[idx] = mergeIncomingCard(card);
     patchCardsInPlace();
     updateBatchBar();
-    if (!skipAutoPrompt) void maybeAutoGenerateCardPrompt(slot);
+    // Ordered workflow: Produk 1 -> Gambar 1 -> Produk 2 -> Gambar 2 -> ...
+    // Once image is placed in this card, automatically jump focus to the NEXT empty card's product name box!
+    if (!skipAutoPrompt) {
+      const nextSlot = findNextEmptyCardSlot(slot);
+      if (nextSlot) {
+        focusCardProductInput(nextSlot);
+      } else {
+        setFocusedCardVisual(slot);
+      }
+      void maybeAutoGenerateCardPrompt(slot);
+    }
   }
 
   async function uploadMultipleImages(files) {
@@ -1496,6 +1560,7 @@
             state.cards = cards;
             patchCardsInPlace();
             updateBatchBar();
+            focusFirstEmptyCardProduct();
             toast('Semua gambar pada kartu berhasil dihapus.', 'info');
           }
         }
@@ -1517,9 +1582,10 @@
       btn.dataset.busy = '1';
       btn.textContent = 'Membuat...';
       try {
+        await flushAllPendingCardEdits();
         const cards = await App().GenerateAllPromptsAI();
         if (cards) {
-          state.cards = cards;
+          state.cards = cards.map((c) => mergeIncomingCard(c));
           patchCardsInPlace();
           updateBatchBar();
         }
@@ -1697,9 +1763,10 @@
             actBtn.disabled = true;
             actBtn.textContent = '...';
             try {
+              await flushAllPendingCardEdits();
               const updated = await App().GenerateCardPromptAI(slot);
               const idx = state.cards.findIndex((c) => c.slot === slot);
-              if (idx !== -1 && updated) state.cards[idx] = updated;
+              if (idx !== -1 && updated) state.cards[idx] = mergeIncomingCard(updated);
               patchCardsInPlace();
               updateBatchBar();
               toast(`Prompt AI Kartu ${slot} berhasil dibuat.`, 'success');
@@ -1810,6 +1877,23 @@
       }
     });
 
+    // Pressing Enter inside a card's product name box saves it immediately and moves to THIS card's image box (or next card's product box if image already exists)!
+    grid.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter' && e.target.matches('[data-role="card-product"]')) {
+        e.preventDefault();
+        const slot = Number(e.target.dataset.slot);
+        await flushProductSave(slot);
+        e.target.blur();
+        const card = state.cards.find((c) => c.slot === slot);
+        if (card && !card.imageUrl) {
+          focusCardImageZone(slot);
+        } else {
+          const nextSlot = findNextEmptyCardSlot(slot);
+          if (nextSlot) focusCardProductInput(nextSlot);
+        }
+      }
+    });
+
     // Drag & drop (single card or multi-image bulk drop)
     grid.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -1840,19 +1924,38 @@
       }
     });
 
-    // Global Smart Paste (Ctrl+V) for images in Studio Cards view
-    // NEVER intercept Ctrl+V while typing/pasting text inside an INPUT or TEXTAREA (e.g. Shopee titles with inline badge icons)!
+    // Global Smart Paste (Ctrl+V) in Studio Cards view:
+    // Ordered workflow:
+    // 1) Start in Nama Produk Kartu 1 -> paste product title -> auto-saves & jumps focus to Kotak Gambar Kartu 1!
+    // 2) Paste image -> lands in Kartu 1 -> auto-jumps focus to Nama Produk Kartu 2!
+    // 3) Paste product title Kartu 2 -> auto-jumps to Kotak Gambar Kartu 2 -> paste image -> Nama Produk Kartu 3 -> ...
     document.addEventListener('paste', async (e) => {
       if (currentNav !== 'studio' || studioSubTab === 'setup') return;
-      const activeEl = document.activeElement;
-      if (
-        activeEl &&
-        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
-      ) {
-        return;
-      }
       const items = Array.from(e.clipboardData?.items || []);
       const imgItem = items.find((it) => it.type && it.type.startsWith('image/'));
+      const plainText = (e.clipboardData?.getData('text/plain') || '').trim();
+      const activeEl = document.activeElement;
+      const activeInProduct = Boolean(activeEl && activeEl.matches('[data-role="card-product"]'));
+
+      if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)) {
+        // Pasting product title text into Nama Produk box (even Shopee rich titles with badge icons):
+        // let the browser paste the text normally, then immediately save & jump to THIS card's image box if no image yet!
+        if (activeInProduct && plainText !== '') {
+          const curSlot = Number(activeEl.dataset.slot);
+          const curCard = state.cards.find((c) => c.slot === curSlot);
+          setTimeout(async () => {
+            await flushProductSave(curSlot);
+            if (curCard && !curCard.imageUrl) {
+              focusCardImageZone(curSlot);
+            }
+          }, 50);
+          return;
+        }
+        // Any other input/textarea or non-image paste -> let normal browser paste run
+        if (!activeInProduct || !imgItem) {
+          return;
+        }
+      }
       if (!imgItem) return;
 
       e.preventDefault();
@@ -1860,27 +1963,31 @@
       if (!file) return;
 
       let targetSlot = null;
-      const focusedCard = focusedSlot ? state.cards.find((c) => c.slot === focusedSlot) : null;
-      const activeInDrop = document.activeElement?.matches('[data-role="drop-zone"]');
-
-      if (activeInDrop && focusedSlot) {
-        targetSlot = focusedSlot;
-      } else if (focusedCard && !focusedCard.imageUrl) {
-        targetSlot = focusedCard.slot;
+      if (activeInProduct) {
+        const curSlot = Number(activeEl.dataset.slot);
+        await flushProductSave(curSlot);
+        const curCard = state.cards.find((c) => c.slot === curSlot);
+        if (curCard && !curCard.imageUrl) {
+          targetSlot = curSlot;
+        } else {
+          targetSlot = findNextEmptyCardSlot(curSlot) || curSlot;
+        }
       } else {
-        const nextEmpty = state.cards.find((c) => !c.imageUrl);
-        targetSlot = nextEmpty ? nextEmpty.slot : focusedSlot || 1;
+        const focusedCard = focusedSlot ? state.cards.find((c) => c.slot === focusedSlot) : null;
+        const activeInDrop = activeEl?.matches('[data-role="drop-zone"]');
+        if (activeInDrop && focusedSlot) {
+          targetSlot = focusedSlot;
+        } else if (focusedCard && !focusedCard.imageUrl) {
+          targetSlot = focusedCard.slot;
+        } else {
+          const nextEmpty = state.cards.find((c) => !c.imageUrl);
+          targetSlot = nextEmpty ? nextEmpty.slot : focusedSlot || 1;
+        }
       }
 
       try {
+        // uploadImageToCard keeps this card's productName and automatically moves focus to the NEXT card's Nama Produk box!
         await uploadImageToCard(targetSlot, file);
-        const afterEmpty = state.cards.find((c) => !c.imageUrl && c.slot !== targetSlot);
-        if (afterEmpty) {
-          focusedSlot = afterEmpty.slot;
-          document.querySelectorAll('.scene-card').forEach((c) => {
-            c.classList.toggle('focused-paste', Number(c.dataset.slot) === focusedSlot);
-          });
-        }
       } catch (err) {
         toast(`Gagal paste gambar: ${errMsg(err)}`, 'error');
       }

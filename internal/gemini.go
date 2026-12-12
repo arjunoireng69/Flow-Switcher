@@ -131,6 +131,8 @@ Rules:
 - %s
 - Preserve the exact product appearance, colors, packaging, and details visible in the image.
 - Describe concrete camera movement, subtle realistic subject/product motion, lighting, and atmosphere suitable for a %d-second clip.
+- If a confirmed product name/title is provided by the user, combine BOTH that exact product identity AND the uploaded image so the action, grip/usage, and environment authentically demonstrate how this specific product is used (never guess a wrong category or unrelated object).
+- NEVER write resolution labels like "4K", "8K", "UHD", "2160p", or "1080p" (use descriptive visual clarity like "crisp detail" instead).
 - NEVER add on-screen text, captions, watermarks, logos, or abrupt scene cuts.
 - Output ONLY these two lines with no markdown, no code fences, and no extra commentary:
 PRODUCT: <short product name>
@@ -284,9 +286,25 @@ func (gc *GeminiClient) callAPI(ctx context.Context, apiKey, model string, reqBo
 	return "", fmt.Errorf("gagal memanggil Gemini API")
 }
 
-// GenerateProductAndPromptForImage reads a product image and asks Gemini Vision for BOTH a clean
-// short product name (for saving the video file) and a Flow-ready motion prompt.
-func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st Settings, imagePath string, duration int, aspectRatio string) (string, string, error) {
+func cleanProductHintForAI(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(
+		"mall inline badge", " ",
+		"Mall inline badge", " ",
+		"MALL INLINE BADGE", " ",
+		"fbs-logo-sg-my-th-ph", " ",
+		"FBS-LOGO-SG-MY-TH-PH", " ",
+	)
+	s = replacer.Replace(s)
+	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+}
+
+// GenerateProductAndPromptForImage reads BOTH the uploaded product image AND the optional user-entered
+// product name/title (productHint) so Gemini Vision produces an accurate, non-hallucinated motion prompt.
+func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st Settings, imagePath string, duration int, aspectRatio string, productHint ...string) (string, string, error) {
 	if strings.TrimSpace(imagePath) == "" {
 		return "", "", fmt.Errorf("gambar belum diupload di kartu ini")
 	}
@@ -298,10 +316,21 @@ func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st
 		return "", "", fmt.Errorf("file gambar kosong")
 	}
 
+	hint := ""
+	if len(productHint) > 0 {
+		hint = cleanProductHintForAI(productHint[0])
+	}
+
 	sysPrompt := buildGeminiSystemInstruction(st, duration, aspectRatio)
 	userText := "Identify the product name and generate the Image-to-Video motion prompt for this uploaded product image."
+	if hint != "" {
+		userText = fmt.Sprintf("Confirmed product name/title: %q. Analyze BOTH this confirmed product name AND the uploaded product image, then generate an accurate Image-to-Video motion prompt that demonstrates this exact product authentically.", hint)
+	}
 	if strings.EqualFold(st.GeminiLanguage, "id") {
 		userText = "Identifikasi nama produk singkat dan buat prompt gerakan Image-to-Video untuk gambar produk yang diupload ini."
+		if hint != "" {
+			userText = fmt.Sprintf("Nama/judul produk dari user: %q. Analisis KEDUANYA (nama produk ini DAN gambar produk yang diupload), lalu buat prompt gerakan Image-to-Video yang akurat sesuai fungsi asli produk tersebut.", hint)
+		}
 	}
 
 	reqBody := geminiRequest{

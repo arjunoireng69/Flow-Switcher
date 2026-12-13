@@ -45,7 +45,7 @@
         <div class="welcome-hero">
           <h1 class="welcome-title">Flow Studio Multi Akun</h1>
           <p class="welcome-desc">
-            Dashboard desktop untuk mengelola seluruh akun Google Flow dalam satu workspace — dilengkapi auto-switch kredit, deteksi akun Pro (hemat 11 kredit), render paralel hingga 5 kartu sekaligus, Gemini AI prompt otomatis, dan pengunduhan terurut sesuai nama produk.
+            Dashboard desktop untuk mengelola seluruh akun Google Flow dalam satu workspace — dilengkapi auto-switch kredit, deteksi akun Pro (hemat 11 kredit), 10 kartu antrean paralel hingga 5x sekaligus, Gemini AI prompt otomatis, dan pengunduhan terurut sesuai nama produk.
           </p>
 
           <div class="welcome-live-strip" id="welcomeLiveStrip">
@@ -65,8 +65,8 @@
             <div class="pillar-desc">Kelola puluhan akun Flow terurut A–Z, sync kredit real-time, deteksi Pro/Non-Pro, dan pindah akun otomatis saat kredit habis.</div>
           </div>
           <div class="pillar-item">
-            <div class="pillar-title">5 Kartu Paralel</div>
-            <div class="pillar-desc">Render hingga 5 video sekaligus antar akun berbeda dengan mode Otomatis atau Manual per akun, plus lanjut otomatis jika ada kartu gagal.</div>
+            <div class="pillar-title">10 Kartu · Render Paralel</div>
+            <div class="pillar-desc">Siapkan hingga 10 kartu produk sekaligus dan render paralel hingga 5x antar akun berbeda, plus lanjut otomatis tanpa ulang jika terhenti.</div>
           </div>
           <div class="pillar-item">
             <div class="pillar-title">Hemat 11 Kredit &amp; Auto-Urut</div>
@@ -146,7 +146,7 @@
             <div class="hub-head">
               <div>
                 <h2 class="hub-title">Studio Render</h2>
-                <p class="hub-sub">Pengaturan prompt, default Flow, dan 5 kartu render</p>
+                <p class="hub-sub">Pengaturan prompt, default Flow, dan 10 kartu render</p>
               </div>
               <span class="credit-pill" id="homeCreditPill">11 cr / video (10+1)</span>
             </div>
@@ -190,15 +190,15 @@
               <button type="button" class="mode-entry-card primary" id="btnEnterAutoMode">
                 <div class="mode-entry-head">
                   <span class="mode-entry-title">Render Otomatis</span>
-                  <span class="mode-entry-badge">5 Kartu · Paralel</span>
+                  <span class="mode-entry-badge">10 Kartu · Paralel</span>
                 </div>
-                <span class="mode-entry-desc">Upload 1–5 gambar sekaligus, otomatis switch akun mengikuti kredit Flow.</span>
+                <span class="mode-entry-desc">Upload 1–10 gambar sekaligus, otomatis switch akun mengikuti kredit Flow.</span>
               </button>
 
               <button type="button" class="mode-entry-card" id="btnEnterManualMode">
                 <div class="mode-entry-head">
                   <span class="mode-entry-title">Render Manual</span>
-                  <span class="mode-entry-badge">5 Kartu · Per Akun</span>
+                  <span class="mode-entry-badge">10 Kartu · Per Akun</span>
                 </div>
                 <span class="mode-entry-desc">Upload gambar satu per satu dan pilih akun Flow spesifik di tiap kartu.</span>
               </button>
@@ -256,12 +256,12 @@
       <section class="studio-pane" id="paneCards">
         <div class="action-strip">
           <div class="action-strip-left">
-            <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnBulkUpload" title="Pilih 1 sampai 5 gambar sekaligus">
+            <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnBulkUpload" title="Pilih 1 sampai 10 gambar sekaligus">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-              <span>Upload 1–5 Gambar</span>
+              <span>Upload 1–10 Gambar</span>
             </button>
 
-            <button type="button" class="btn btn-ghost btn-sm btn-icon-danger" id="btnClearAllImages" title="Hapus semua gambar di 5 kartu (reset untuk batch baru)">
+            <button type="button" class="btn btn-ghost btn-sm btn-icon-danger" id="btnClearAllImages" title="Hapus semua gambar di 10 kartu (reset untuk batch baru)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
             </button>
 
@@ -319,7 +319,7 @@
             <textarea
               id="masterPrompt"
               rows="8"
-              placeholder="Klik Tulis untuk mengetik atau paste prompt video, lalu Simpan agar otomatis masuk ke semua 5 kartu..."
+              placeholder="Klik Tulis untuk mengetik atau paste prompt video, lalu Simpan agar otomatis masuk ke semua 10 kartu..."
             ></textarea>
           </div>
 
@@ -361,7 +361,7 @@
               </div>
 
               <div class="setup-actions-foot">
-                <button type="button" class="btn btn-primary btn-sm" id="btnBackToCards">Lanjut ke 5 Kartu Render</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnBackToCards">Lanjut ke 10 Kartu Render</button>
               </div>
             </div>
           </div>

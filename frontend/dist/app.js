@@ -105,16 +105,20 @@
   function focusCardImageZone(slot) {
     slot = Number(slot);
     setFocusedCardVisual(slot);
-    const dz = document.querySelector(`.scene-card[data-slot="${slot}"] [data-role="drop-zone"]`);
-    if (dz) dz.focus();
+    const cardEl = document.querySelector(`.scene-card[data-slot="${slot}"]`);
+    cardEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const dz = cardEl?.querySelector('[data-role="drop-zone"]');
+    if (dz) dz.focus({ preventScroll: true });
   }
 
   function focusCardProductInput(slot) {
     slot = Number(slot);
     setFocusedCardVisual(slot);
+    const cardEl = document.querySelector(`.scene-card[data-slot="${slot}"]`);
+    cardEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     const inp = getDomProductInput(slot);
     if (inp) {
-      inp.focus();
+      inp.focus({ preventScroll: true });
       if (inp.value) {
         try {
           inp.setSelectionRange(0, inp.value.length);
@@ -282,7 +286,7 @@
       hintEl.textContent =
         studioSubTab === 'manual'
           ? 'Mode Manual: pilih akun di tiap kartu, upload satu per satu, lalu Generate'
-          : 'Auto-Switch mengikuti kredit · Drop 1–5 gambar atau Paste Ctrl+V';
+          : 'Auto-Switch mengikuti kredit · Drop 1–10 gambar atau Paste Ctrl+V';
     }
   }
 
@@ -511,7 +515,7 @@
       mp.placeholder =
         promptMode === 'gemini'
           ? 'Opsional (fallback): di mode Auto AI, setiap kartu otomatis dibuatkan prompt dari gambarnya via Gemini...'
-          : 'Klik Tulis untuk mengetik atau paste prompt video, lalu Simpan agar otomatis masuk ke semua 5 kartu...';
+          : 'Klik Tulis untuk mengetik atau paste prompt video, lalu Simpan agar otomatis masuk ke semua 10 kartu...';
       updatePromptToolbarUI();
     }
 
@@ -1477,7 +1481,7 @@
       updatePromptToolbarUI();
       try {
         await patchSettings({ masterPrompt: val });
-        toast('Prompt utama disimpan ke semua 5 kartu.', 'success');
+        toast('Prompt utama disimpan ke semua 10 kartu.', 'success');
       } catch (err) {
         toast(errMsg(err), 'error');
       }

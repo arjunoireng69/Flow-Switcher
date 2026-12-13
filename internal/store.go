@@ -108,14 +108,16 @@ type Card struct {
 	Status          string `json:"status"` // idle | queued | running | completed | error
 	Progress        int    `json:"progress"`
 	StatusMessage   string `json:"statusMessage"`
-	VideoFileName   string `json:"videoFileName"`
-	VideoURL        string `json:"videoUrl"`
-	VideoLocalPath  string `json:"videoLocalPath"`
-	Downloaded      bool   `json:"downloaded"`
-	StartedAt       string `json:"startedAt"`
-	CompletedAt     string `json:"completedAt"`
-	UsedAccountName string `json:"usedAccountName"`
-	Error           string `json:"error"`
+	VideoFileName    string `json:"videoFileName"`
+	VideoURL         string `json:"videoUrl"`
+	VideoLocalPath   string `json:"videoLocalPath"`
+	Downloaded       bool   `json:"downloaded"`
+	FlowProjectURL   string `json:"flowProjectUrl"`
+	FlowProjectAccID string `json:"flowProjectAccId"`
+	StartedAt        string `json:"startedAt"`
+	CompletedAt      string `json:"completedAt"`
+	UsedAccountName  string `json:"usedAccountName"`
+	Error            string `json:"error"`
 }
 
 type HistoryEntry struct {
@@ -366,10 +368,12 @@ func (s *Store) defaultState() PersistentState {
 	}
 }
 
+const TotalCardSlots = 10
+
 func (s *Store) defaultCards() []Card {
 	p := ModelPresets[0]
-	cards := make([]Card, 5)
-	for i := 0; i < 5; i++ {
+	cards := make([]Card, TotalCardSlots)
+	for i := 0; i < TotalCardSlots; i++ {
 		cards[i] = Card{
 			Slot:             i + 1,
 			ID:               fmt.Sprintf("card-%d", i+1),
@@ -454,8 +458,10 @@ func (s *Store) load() {
 	s.cards = s.defaultCards()
 	if raw, err := os.ReadFile(s.CardsPath); err == nil {
 		var saved []Card
-		if json.Unmarshal(raw, &saved) == nil && len(saved) == 5 {
+		if json.Unmarshal(raw, &saved) == nil && len(saved) > 0 && len(saved) <= TotalCardSlots {
 			for i := range saved {
+				saved[i].Slot = i + 1
+				saved[i].ID = fmt.Sprintf("card-%d", i+1)
 				if saved[i].Status == "running" || saved[i].Status == "queued" {
 					saved[i].Status = "idle"
 					saved[i].Progress = 0
@@ -476,8 +482,8 @@ func (s *Store) load() {
 						saved[i].Downloaded = false
 					}
 				}
+				s.cards[i] = saved[i]
 			}
-			s.cards = saved
 		}
 	}
 	s.syncCardsWithSettingsLocked()

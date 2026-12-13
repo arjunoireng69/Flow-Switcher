@@ -30,6 +30,7 @@ import (
 var (
 	ErrInsufficientCredits = errors.New("kredit Google Flow tidak cukup")
 	ErrEmptyPrompt         = errors.New("prompt video masih kosong")
+	ErrResumePendingVideo  = errors.New("video sudah diproses di Flow (lanjut unduh tanpa ulang agar hemat kredit)")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
@@ -47,14 +48,37 @@ var (
 	reLeadingSeq   = regexp.MustCompile(`^(\d{1,4})[.\s_-]+`)
 )
 
+// isLowCreditWarningText detects Google Flow's dismissible "credits running low / hampir habis" info banner
+// (accounts with ~50-60 credits still have plenty of credits to render and must NOT be treated as out-of-credits!).
+func isLowCreditWarningText(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "hampir habis") ||
+		strings.Contains(low, "running low") ||
+		strings.Contains(low, "almost out of credits") ||
+		strings.Contains(low, "akan direset setiap bulan") ||
+		strings.Contains(low, "reset every month") ||
+		strings.Contains(low, "tambah poin ai") ||
+		strings.Contains(low, "isi ulang untuk menambah")
+}
+
 // isCreditErrorText detects English or Indonesian Google Flow messages indicating insufficient credits / upgrade required.
 func isCreditErrorText(s string) bool {
 	low := strings.ToLower(strings.TrimSpace(s))
 	if low == "" {
 		return false
 	}
+	if isLowCreditWarningText(low) &&
+		!strings.Contains(low, "kredit tidak cukup") &&
+		!strings.Contains(low, "not enough credits") &&
+		!strings.Contains(low, "insufficient credits") &&
+		!strings.Contains(low, "upgrade or get more credits to continue") {
+		return false
+	}
 	for _, needle := range []string{
-		"get more credits",
+		"get more credits to continue",
 		"more credits to continue",
 		"upgrade or get more credits",
 		"upgrade to continue",
@@ -67,9 +91,7 @@ func isCreditErrorText(s string) bool {
 		"kredit tidak cukup",
 		"kredit anda tidak cukup",
 		"tidak memiliki cukup kredit",
-		"kredit habis",
-		"tambah kredit",
-		"beli kredit",
+		"kredit anda habis",
 		"upgrade untuk melanjutkan",
 	} {
 		if strings.Contains(low, needle) {
@@ -472,6 +494,27 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		return GenerationResult{}, fmt.Errorf(`Google menampilkan verifikasi manual di Chrome "%s". Selesaikan di Chrome lalu coba lagi.`, acc.Name)
 	}
 
+	// RESUME CHECK (Zero Double-Spend!):
+	// If this card previously submitted a render on THIS account's Flow project (e.g. timed out or download failed),
+	// open that exact project URL FIRST to check whether the video is ALREADY finished or still rendering!
+	if strings.TrimSpace(card.FlowProjectURL) != "" && (card.FlowProjectAccID == "" || card.FlowProjectAccID == acc.ID) {
+		onProgress(14, "Mengecek video yang sudah diproses di project Flow sebelumnya...")
+		fa.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf(`[RESUME] Membuka ulang project Flow Kartu #%d (%s) untuk cek video tanpa generate ulang...`, card.Slot, card.FlowProjectURL),
+		})
+		resumed, okResumed, resErr := fa.tryResumeExistingProject(ctx, tabCtx, card, acc, cfg, settings, onProgress)
+		if okResumed {
+			return resumed, resErr
+		}
+		// Old project had no video & no active render -> clear stale pointer and proceed cleanly to new generation
+		_, _ = fa.store.UpdateCard(card.Slot, func(c *Card) {
+			c.FlowProjectURL = ""
+			c.FlowProjectAccID = ""
+		})
+		fa.emit("cards", fa.store.GetCards())
+	}
+
 	// Step 1: Strictly ensure we are INSIDE a Flow project (/project/...) with the prompt composer ready!
 	// Never proceed to upload/prompt while still on https://flow.google.com/ home page.
 	onProgress(16, "Menyiapkan Project baru di Google Flow...")
@@ -590,6 +633,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			return GenerationResult{}, err
 		}
 	}
+
+	// Dismiss Flow's "Kredit Google Flow Anda hampir habis / credits are running low" info banner (click its X)
+	// so accounts with 50+ remaining credits proceed cleanly without visual clutter or false credit detection!
+	fa.dismissLowCreditWarningBanner(ctx, tabCtx)
 
 	// Helper JS to locate the Google Flow composer box ("Apa yang ingin Anda buat?" + "+" + "->")
 	const pickMainComposerJS = `
@@ -1782,6 +1829,45 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		return t.includes('download') || t.includes('unduh');
 	}).length`, &existingDlCount))
 
+	const flowErrorMatchJS = `
+		const isFlowErrorLine = (l) => {
+			if (!l || l.length > 360) return false;
+			const low = l.toLowerCase();
+			// Ignore dismissible "credits running low / hampir habis" info banner (account still has plenty of credits!)
+			if (low.includes('hampir habis') || low.includes('running low') || low.includes('almost out of credits') ||
+				low.includes('akan direset setiap bulan') || low.includes('reset every month') ||
+				low.includes('tambah poin ai') || low.includes('isi ulang untuk menambah')) {
+				return false;
+			}
+			return low.includes('terjadi error') || low.includes('terjadi kesalahan') ||
+				low.includes('something went wrong') || low.includes('gagal membuat') ||
+				low.includes('failed to generate') || low.includes('generation failed') ||
+				low.includes('unable to generate') || low.includes('tidak dapat membuat') ||
+				low.includes('kredit tidak cukup') || low.includes('kredit anda tidak cukup') ||
+				low.includes('tidak memiliki cukup kredit') || low.includes('not enough credits') ||
+				low.includes('don\'t have enough credits') || low.includes('do not have enough credits') ||
+				low.includes('insufficient credits') || low.includes('kredit anda habis') ||
+				low.includes('out of credits') || low.includes('get more credits to continue') ||
+				low.includes('more credits to continue') || low.includes('upgrade or get more credits') ||
+				low.includes('melanggar kebijakan') || low.includes('violates') ||
+				low.includes('gagal mengunggah') || low.includes('upload failed') ||
+				low.includes('quota exceeded') || low.includes('limit reached') ||
+				low.includes('batas tercapai') ||
+				low === 'coba lagi' || low === 'try again' ||
+				low.startsWith('error terjadi error') || low.endsWith('terjadi error. coba lagi.');
+		};
+	`
+
+	// Snapshot error count & thumb_up count STRICTLY BEFORE clicking Generate so instant errors (<1s) are ALWAYS caught on poll #1!
+	var existingErrCount int
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+		%s
+		const bodyText = document.body ? document.body.innerText : '';
+		return bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine).length;
+	})()`, flowErrorMatchJS), &existingErrCount))
+	var existingThumbCount int
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`((document.body ? document.body.innerText : '').match(/\bthumb_up\b/gi) || []).length`, &existingThumbCount))
+
 	// Prepare isolated CDP download staging folder so clicking Flow's "Download -> 720p" saves cleanly
 	stageDir := filepath.Join(fa.store.DataDir, "cdp_dl", fmt.Sprintf("card_%d", card.Slot))
 	_ = os.RemoveAll(stageDir)
@@ -2063,47 +2149,39 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		return GenerationResult{}, fmt.Errorf(`Prompt belum terkirim dari kotak composer (tombol="%s", disabled=%v). Coba klik Generate lagi.`, genBtn.Label, genBtn.Disabled)
 	}
 
+	// Prompt successfully submitted! Save this exact Flow project URL + account ID immediately so if anything stalls
+	// or download fails later, clicking Generate / Generate All resumes & downloads THIS video with 0 extra render credits!
+	var submittedURL string
+	_ = chromedp.Run(tabCtx, chromedp.Location(&submittedURL))
+	if strings.Contains(submittedURL, "/project") {
+		_, _ = fa.store.UpdateCard(card.Slot, func(c *Card) {
+			c.FlowProjectURL = submittedURL
+			c.FlowProjectAccID = acc.ID
+		})
+		fa.emit("cards", fa.store.GetCards())
+	}
+
+	clearPendingProject := func() {
+		_, _ = fa.store.UpdateCard(card.Slot, func(c *Card) {
+			c.FlowProjectURL = ""
+			c.FlowProjectAccID = ""
+		})
+		fa.emit("cards", fa.store.GetCards())
+	}
+
 	// Step 7: Smart Interactive Poll — handles Flow's Model Radio (SS2), "Selalu setujui di project" (SS3),
-	// detects errors/stalls fast (so QueueManager switches accounts immediately), and detects video completion!
+	// detects errors/stalls accurately (NEVER killing an active render early!), and detects video completion!
 	maxWait := time.Duration(cfg.Timeouts.GenerationMaxMs) * time.Millisecond
-	if maxWait <= 0 || maxWait > 3*time.Minute {
-		maxWait = 3 * time.Minute
+	if maxWait <= 0 || maxWait < 4*time.Minute {
+		maxWait = 4 * time.Minute
+	}
+	if maxWait > 5*time.Minute {
+		maxWait = 5 * time.Minute
 	}
 	pollInterval := time.Duration(cfg.Timeouts.PollIntervalMs) * time.Millisecond
 	if pollInterval <= 0 {
 		pollInterval = 2000 * time.Millisecond
 	}
-
-	const flowErrorMatchJS = `
-		const isFlowErrorLine = (l) => {
-			if (!l || l.length > 360) return false;
-			const low = l.toLowerCase();
-			return low.includes('terjadi error') || low.includes('terjadi kesalahan') ||
-				low.includes('something went wrong') || low.includes('gagal membuat') ||
-				low.includes('failed to generate') || low.includes('generation failed') ||
-				low.includes('unable to generate') || low.includes('tidak dapat membuat') ||
-				low.includes('kredit tidak cukup') || low.includes('kredit anda tidak cukup') ||
-				low.includes('tidak memiliki cukup kredit') || low.includes('not enough credits') ||
-				low.includes('don\'t have enough credits') || low.includes('do not have enough credits') ||
-				low.includes('insufficient credits') || low.includes('kredit habis') ||
-				low.includes('out of credits') || low.includes('get more credits') ||
-				low.includes('more credits to continue') || low.includes('upgrade or get more credits') ||
-				low.includes('tambah kredit') || low.includes('beli kredit') ||
-				low.includes('melanggar kebijakan') || low.includes('violates') ||
-				low.includes('gagal mengunggah') || low.includes('upload failed') ||
-				low.includes('quota exceeded') || low.includes('limit reached') ||
-				low.includes('batas tercapai') ||
-				low === 'coba lagi' || low === 'try again' ||
-				low.startsWith('error terjadi error') || low.endsWith('terjadi error. coba lagi.');
-		};
-	`
-
-	var existingErrCount int
-	_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-		%s
-		const bodyText = document.body ? document.body.innerText : '';
-		return bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine).length;
-	})()`, flowErrorMatchJS), &existingErrCount))
 
 	// Count finished video cards in the main media grid (<video> or "play_circle*" cards WITHOUT a "%" progress badge).
 	// Note: Flow renders video thumbnails via canvas/background-image/sibling layers (not always nested <img>),
@@ -2137,8 +2215,6 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 	var existingPlayCards int
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(countPlayIconsJS, &existingPlayCards))
-	var existingThumbCount int
-	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`((document.body ? document.body.innerText : '').match(/\bthumb_up\b/gi) || []).length`, &existingThumbCount))
 
 	start := time.Now()
 	lastDiagAt := time.Now()
@@ -2150,10 +2226,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	lastAutoReplyAt := time.Time{}
 	stableDoneTicks := 0
 	sawRenderPct := false
+	sawRenderActive := false
 	lastSeenPct := ""
 	lastPctChangeAt := time.Now()
-	const noProgressStallLimit = 50 * time.Second
-	const frozenPctStallLimit = 105 * time.Second
+	const noProgressStallLimit = 90 * time.Second
+	const frozenPctStallLimit = 135 * time.Second
 
 	for time.Since(start) < maxWait {
 		if err := sleepCtx(ctx, pollInterval); err != nil {
@@ -2301,18 +2378,19 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		netVidMu.Unlock()
 
 		var pollState struct {
-			Videos             []string `json:"videos"`
-			PlayCards          int      `json:"playCards"`
-			GeneratingCards    int      `json:"generatingCards"`
-			DlBtnCount         int      `json:"dlBtnCount"`
-			ThumbUpCount       int      `json:"thumbUpCount"`
-			FlowPct            string   `json:"flowPct"`
-			AgentStillRunning  bool     `json:"agentStillRunning"`
-			AgentStartedRender bool     `json:"agentStartedRender"`
-			AgentAskingConfirm bool     `json:"agentAskingConfirm"`
-			AgentTail          string   `json:"agentTail"`
-			ErrorBanner        string   `json:"errorBanner"`
-			ErrorCount         int      `json:"errorCount"`
+			Videos              []string `json:"videos"`
+			PlayCards           int      `json:"playCards"`
+			GeneratingCards     int      `json:"generatingCards"`
+			DlBtnCount          int      `json:"dlBtnCount"`
+			ThumbUpCount        int      `json:"thumbUpCount"`
+			FlowPct             string   `json:"flowPct"`
+			AgentStillRunning   bool     `json:"agentStillRunning"`
+			AgentStartedRender  bool     `json:"agentStartedRender"`
+			HasLoadingIndicator bool     `json:"hasLoadingIndicator"`
+			AgentAskingConfirm  bool     `json:"agentAskingConfirm"`
+			AgentTail           string   `json:"agentTail"`
+			ErrorBanner         string   `json:"errorBanner"`
+			ErrorCount          int      `json:"errorCount"`
 		}
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
 			%s
@@ -2325,13 +2403,52 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const tailText = bodyText.slice(Math.max(0, bodyText.length - 420));
 			const lowTail = tailText.toLowerCase();
 			const agentStillRunning = tailText.includes('Hentikan') || /\bstop\b/i.test(tailText.slice(Math.max(0, tailText.length - 180)));
-			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') || lowTail.includes('sedang membuat') || lowTail.includes('generating your');
-			const agentAskingConfirm = !agentStillRunning && (
-				lowTail.includes('would you like') || lowTail.includes('instead?') ||
-				lowTail.includes('shall i') || lowTail.includes('do you want') ||
-				lowTail.includes('proceed?') || lowTail.includes('continue?') ||
-				lowTail.includes('apakah anda ingin') || lowTail.includes('ingin saya') ||
-				lowTail.includes('lanjutkan?')
+			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') ||
+				lowTail.includes('sedang membuat') || lowTail.includes('generating your') ||
+				lowTail.includes('creating your video') || lowTail.includes('making your video') ||
+				lowTail.includes('membuat video') || lowTail.includes('sedang diproses') ||
+				lowTail.includes('working on') || lowTail.includes('generating a ') ||
+				lowTail.includes('generating the ');
+
+			// Detect active loading/rendering spinners, progress bars, shimmer/skeleton tiles, or "Membuat/Generating" text in the LEFT workspace!
+			let hasLoadingIndicator = false;
+			for (const el of Array.from(document.querySelectorAll('[role="progressbar"], progress, svg.animate-spin, [class*="shimmer" i], [class*="skeleton" i], [class*="spinner" i]'))) {
+				const r = el.getBoundingClientRect();
+				if (r.width >= 16 && r.height >= 16 && r.top > 50 && r.left < window.innerWidth * 0.68) {
+					hasLoadingIndicator = true;
+					break;
+				}
+			}
+			if (!hasLoadingIndicator) {
+				for (const el of Array.from(document.querySelectorAll('div, span, p'))) {
+					if (el.children.length > 0) continue;
+					const t = (el.textContent || '').trim().toLowerCase();
+					if (!t || t.length > 36) continue;
+					if (t.includes('generating') || t.includes('rendering') || t.includes('mengantre') || t.includes('queued') || t === 'membuat...' || t.startsWith('membuat video')) {
+						const r = el.getBoundingClientRect();
+						if (r.width > 0 && r.height > 0 && r.top > 60 && r.left < window.innerWidth * 0.68 && !el.closest('textarea, input')) {
+							hasLoadingIndicator = true;
+							break;
+						}
+					}
+				}
+			}
+
+			// Strip Flow's composer placeholder ("Apa yang ingin Anda buat?") before checking if the Agent asked a question ending in "?"
+			const replyOnlyTail = lowTail
+				.replace(/apa yang ingin anda buat\?/g, '')
+				.replace(/what do you want to create\?/g, '')
+				.replace(/google flow dapat membuat kesalahan[\s\S]*/g, '')
+				.replace(/google flow can make mistakes[\s\S]*/g, '')
+				.trim();
+			const agentAskingConfirm = !agentStillRunning && !agentStartedRender && !hasLoadingIndicator && (
+				replyOnlyTail.includes('would you like') || replyOnlyTail.includes('instead?') ||
+				replyOnlyTail.includes('shall i') || replyOnlyTail.includes('do you want') ||
+				replyOnlyTail.includes('proceed?') || replyOnlyTail.includes('continue?') ||
+				replyOnlyTail.includes('please specify') || replyOnlyTail.includes('could you clarify') ||
+				replyOnlyTail.includes('let me know') || replyOnlyTail.includes('apakah anda ingin') ||
+				replyOnlyTail.includes('ingin saya') || replyOnlyTail.includes('lanjutkan?') ||
+				replyOnlyTail.includes('bisa sebutkan') || /\?\s*(?:thumb_up|content_copy|$)/.test(replyOnlyTail)
 			);
 
 			// Inspect every play_circle card & rendering tile in the LEFT media grid:
@@ -2402,7 +2519,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const errLines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine);
 			const errorBanner = errLines.length > 0 ? errLines[errLines.length - 1] : '';
 			const agentTail = tailText.replace(/\s+/g, ' ').trim().slice(-200);
-			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length };
+			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, hasLoadingIndicator, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length };
 		})()`, flowErrorMatchJS), &pollState))
 
 		// ALWAYS check credit errors & Flow error banners BEFORE autoReply so we NEVER reply to an out-of-credits or errored account!
@@ -2411,6 +2528,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			if errMsg == "" {
 				errMsg = "You can upgrade or get more credits to continue."
 			}
+			clearPendingProject()
 			// Sync real remaining credits if readable (e.g. 20 cr < 30 cr Mode B cost), otherwise set 0 so user sees accurate status.
 			if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive {
 				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
@@ -2428,23 +2546,36 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			return GenerationResult{}, fmt.Errorf(`%w: %s`, ErrInsufficientCredits, errMsg)
 		}
 
-		if pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount {
+		tailLowForErr := strings.ToLower(pollState.AgentTail)
+		tailHasFlowErr := strings.Contains(tailLowForErr, "terjadi error") ||
+			strings.Contains(tailLowForErr, "terjadi kesalahan") ||
+			strings.Contains(tailLowForErr, "something went wrong") ||
+			strings.Contains(tailLowForErr, "failed to generate") ||
+			strings.Contains(tailLowForErr, "gagal membuat")
+		if (pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount) ||
+			(tailHasFlowErr && pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator && pollState.PlayCards <= existingPlayCards) {
+			errText := pollState.ErrorBanner
+			if errText == "" {
+				errText = "Terjadi error. Coba lagi."
+			}
+			clearPendingProject()
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), pollState.ErrorBanner),
+				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), errText),
 			})
-			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", pollState.ErrorBanner)
+			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", errText)
 		}
 
-		// If Mode B Flow Agent stopped to ask a clarifying question (e.g. "Would you like to generate it at 720p instead?")
+		// If Mode B Flow Agent stopped to ask a clarifying question (e.g. "Would you like to generate it at 720p instead?" or placeholder location question)
 		// or waits after a radio option is checked instead of rendering video, automatically reply to confirm & start immediately!
 		// NEVER auto-reply if Flow already started generating a video card on the left!
-		shouldAutoReply := pollState.AgentAskingConfirm || (pollState.ThumbUpCount > existingThumbCount && !pollState.AgentStartedRender)
+		shouldAutoReply := pollState.AgentAskingConfirm || (pollState.ThumbUpCount > existingThumbCount && !pollState.AgentStartedRender && !pollState.HasLoadingIndicator)
 		if autoReplyCount < 3 && elapsed >= 4*time.Second &&
 			(lastAutoReplyAt.IsZero() || time.Since(lastAutoReplyAt) >= 10*time.Second) &&
 			shouldAutoReply &&
 			pollState.FlowPct == "" &&
 			pollState.GeneratingCards == 0 &&
+			!pollState.HasLoadingIndicator &&
 			!pollState.AgentStillRunning &&
 			pollState.PlayCards <= existingPlayCards &&
 			foundVideoSrc == "" {
@@ -2468,14 +2599,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			if activeDur <= 0 {
 				activeDur = pFlow.DefaultDuration
 			}
-			// If Flow explicitly asked "Would you like to generate it at 720p instead?", accept cleanly so it starts rendering immediately!
-			lowAgentTail := strings.ToLower(pollState.AgentTail)
-			var followUp string
-			if strings.Contains(lowAgentTail, "instead") || strings.Contains(lowAgentTail, "720p") {
-				followUp = fmt.Sprintf("Yes, please proceed and generate the %ds %s video immediately using %s (1 output) based on the uploaded reference image. Do not ask further questions.", activeDur, activeRatio, modelShort)
-			} else {
-				followUp = fmt.Sprintf("Yes, proceed immediately and generate the %ds %s video using %s (1 output) based on the uploaded product image. Do not ask any further questions.", activeDur, activeRatio, modelShort)
-			}
+			// Accept Flow's suggested defaults & tell it to pick natural creative choices for any placeholders so it renders IMMEDIATELY!
+			followUp := fmt.Sprintf("Yes, please proceed immediately using %s (%ds, %s, 1 output) based on the uploaded product image. Use natural creative choices for any unspecified details or placeholders and generate the video right now without asking further questions.", modelShort, activeDur, activeRatio)
 			var fPos struct {
 				Found bool    `json:"found"`
 				X     float64 `json:"x"`
@@ -2525,45 +2650,55 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 		if pollState.FlowPct != "" || pollState.GeneratingCards > 0 {
 			sawRenderPct = true
+			sawRenderActive = true
 			if pollState.FlowPct != "" && pollState.FlowPct != lastSeenPct {
 				lastSeenPct = pollState.FlowPct
 				lastPctChangeAt = time.Now()
 			}
 		}
+		if pollState.AgentStartedRender || pollState.HasLoadingIndicator || pollState.AgentStillRunning {
+			sawRenderActive = true
+		}
 
 		// Reset stall clock if autoReply just sent a confirmation so Flow gets fresh time to start rendering!
-		if !lastAutoReplyAt.IsZero() && time.Since(lastAutoReplyAt) < 25*time.Second {
-			// Give Flow up to 25s after our confirmation reply before declaring no-progress stall
-		} else if !sawRenderPct && elapsed >= noProgressStallLimit &&
+		if !lastAutoReplyAt.IsZero() && time.Since(lastAutoReplyAt) < 35*time.Second {
+			// Give Flow up to 35s after our confirmation reply before declaring no-progress stall
+		} else if !sawRenderActive && elapsed >= noProgressStallLimit &&
 			pollState.GeneratingCards == 0 &&
 			pollState.FlowPct == "" &&
+			!pollState.HasLoadingIndicator &&
+			!pollState.AgentStartedRender &&
 			pollState.PlayCards <= existingPlayCards &&
 			foundVideoSrc == "" &&
 			!pollState.AgentStillRunning {
+			// Flow genuinely NEVER started rendering (no spinner, no shimmer, no AgentStartedRender, no %) for 90s ->
+			// clear pending project and switch cleanly to another healthy account!
+			clearPendingProject()
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Render tidak berjalan setelah %d detik (gen=0, done=%d) — menghentikan percobaan di akun ini...", int(elapsed.Seconds()), pollState.PlayCards),
+				Message: fmt.Sprintf("[FLOW] Render belum juga dimulai setelah %d detik (gen=0, loading=false, done=%d) — pindah ke akun lain...", int(elapsed.Seconds()), pollState.PlayCards),
 			})
-			return GenerationResult{}, fmt.Errorf("Render Flow tidak dimulai setelah %d detik (kemungkinan akun terkendala / menunggu konfirmasi)", int(elapsed.Seconds()))
+			return GenerationResult{}, fmt.Errorf("Render Flow tidak dimulai setelah %d detik (akun tidak merespons)", int(elapsed.Seconds()))
 		}
-		// 2) Render started on a real card (generatingCards > 0) but percentage froze without moving for >105s -> fail fast!
+		// 2) Render started on a real card (generatingCards > 0) but percentage froze without moving for >135s ->
+		// KEEP FlowProjectURL so clicking Generate resumes & downloads if Flow finishes it, NEVER double-spending credits!
 		if sawRenderPct && pollState.GeneratingCards > 0 && lastSeenPct != "" && time.Since(lastPctChangeAt) >= frozenPctStallLimit &&
 			pollState.PlayCards <= existingPlayCards && foundVideoSrc == "" {
 			fa.emit("log", LogEntry{
 				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Render macet di %s selama %d detik — menghentikan percobaan di akun ini...", lastSeenPct, int(time.Since(lastPctChangeAt).Seconds())),
+				Message: fmt.Sprintf("[FLOW] Render tertahan di %s selama %d detik — menyimpan sesi Flow agar bisa lanjut unduh tanpa ulang dari awal.", lastSeenPct, int(time.Since(lastPctChangeAt).Seconds())),
 			})
-			return GenerationResult{}, fmt.Errorf("Render Flow macet di %s terlalu lama", lastSeenPct)
+			return GenerationResult{}, fmt.Errorf("%w: render tertahan di %s terlalu lama (klik Generate lagi untuk cek & lanjut unduh)", ErrResumePendingVideo, lastSeenPct)
 		}
 
 		// Mark finished when:
 		// 1) A real new MP4 URL was captured, OR
 		// 2) A new main-grid video card has NO generating spinner/badge (generatingCards == 0, !agentStillRunning),
-		//    confirmed for 2 consecutive polls AFTER either watching render "%" finish (sawRenderPct) OR >= 32s elapsed!
+		//    confirmed for 2 consecutive polls AFTER either watching render activity OR >= 32s elapsed!
 		readyByCard := pollState.PlayCards > existingPlayCards &&
 			pollState.GeneratingCards == 0 &&
 			!pollState.AgentStillRunning &&
-			(sawRenderPct || elapsed >= 32*time.Second)
+			(sawRenderActive || elapsed >= 32*time.Second)
 
 		if readyByCard {
 			stableDoneTicks++
@@ -2590,6 +2725,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 		if pollState.FlowPct != "" {
 			onProgress(pct, fmt.Sprintf("Render Google Flow %s (%ds)", pollState.FlowPct, int(elapsed.Seconds())))
+		} else if pollState.HasLoadingIndicator || pollState.AgentStartedRender {
+			onProgress(pct, fmt.Sprintf("Google Flow sedang merender... (%ds)", int(elapsed.Seconds())))
 		} else {
 			onProgress(pct, fmt.Sprintf("Menunggu render Google Flow... (%ds)", int(elapsed.Seconds())))
 		}
@@ -2603,15 +2740,39 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			})()`, &chatTail))
 			fa.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf("[FLOW] Cek (%ds) video=%d done=%d gen=%d | Layar Flow: %s", int(elapsed.Seconds()), len(pollState.Videos), pollState.PlayCards, pollState.GeneratingCards, chatTail),
+				Message: fmt.Sprintf("[FLOW] Cek (%ds) video=%d done=%d gen=%d loading=%v started=%v | Layar Flow: %s", int(elapsed.Seconds()), len(pollState.Videos), pollState.PlayCards, pollState.GeneratingCards, pollState.HasLoadingIndicator, pollState.AgentStartedRender, chatTail),
 			})
 		}
 	}
 
 	if foundVideoSrc == "" && !hasNewVideoCard {
+		if sawRenderActive {
+			// Render DID start on Flow — keep FlowProjectURL so clicking Generate resumes & downloads WITHOUT re-generating!
+			return GenerationResult{}, fmt.Errorf(`%w: render di "%s" melewati %d detik (klik Generate / Generate All lagi untuk lanjut cek & unduh tanpa ulang)`, ErrResumePendingVideo, acc.Name, int(maxWait.Seconds()))
+		}
+		clearPendingProject()
 		return GenerationResult{}, fmt.Errorf(`Timeout menunggu video selesai (%d detik). Cek hasil langsung di Flow.`, int(maxWait.Seconds()))
 	}
 
+	// Step 8: Scrape & Download via shared download helper (reused by both fresh renders and Resume!)
+	return fa.downloadFlowVideo(ctx, tabCtx, card, settings, stageDir, existingVideos, &netVidMu, &netVideoURL, foundVideoSrc, effectiveUpscale, effectiveCreditsCost, usedFallbackNative720, onProgress)
+}
+
+func (fa *FlowAutomation) downloadFlowVideo(
+	ctx context.Context,
+	tabCtx context.Context,
+	card Card,
+	settings Settings,
+	stageDir string,
+	existingVideos map[string]bool,
+	netVidMu *sync.Mutex,
+	netVideoURL *string,
+	foundVideoSrc string,
+	effectiveUpscale bool,
+	effectiveCreditsCost int,
+	usedFallbackNative720 bool,
+	onProgress ProgressFunc,
+) (GenerationResult, error) {
 	// Step 8: Scrape & Download via Flow's context menu (SS 2: Right-click / ⋮ on newest video -> Download -> 720p Resolusi ditingkatkan · 1 kredit, or Ukuran asli)
 	quality := card.Resolution
 	if quality == "" {
@@ -2957,8 +3118,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			for waitV := 0; waitV < 8; waitV++ {
 				_ = sleepCtx(ctx, 600*time.Millisecond)
 				netVidMu.Lock()
-				if netVideoURL != "" && !existingVideos[netVideoURL] {
-					foundVideoSrc = netVideoURL
+				if *netVideoURL != "" && !existingVideos[*netVideoURL] {
+					foundVideoSrc = *netVideoURL
 				}
 				netVidMu.Unlock()
 				if foundVideoSrc != "" {
@@ -2994,23 +3155,103 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					fa.emit("log", LogEntry{Level: "warn", Message: "[FLOW] Screenshot debug download: " + shotPath})
 				}
 			}
-			return GenerationResult{}, fmt.Errorf("Video selesai tapi URL/file download tidak ditemukan.")
+			return GenerationResult{}, fmt.Errorf("%w: video selesai tapi URL/file download belum ketemu (klik Generate lagi untuk lanjut unduh tanpa ulang)", ErrResumePendingVideo)
 		}
 
 		savedDirect := false
 		if strings.HasPrefix(foundVideoSrc, "http://") || strings.HasPrefix(foundVideoSrc, "https://") {
-			fa.emit("log", LogEntry{Level: "info", Message: "[DOWNLOAD] Mengunduh MP4 langsung via Go HTTP (tanpa CORS)..."})
-			httpClient := &http.Client{Timeout: 60 * time.Second}
-			if resp, errH := httpClient.Get(foundVideoSrc); errH == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode == 200 {
-					if outFile, errF := os.Create(localPath); errF == nil {
-						written, errCopy := io.Copy(outFile, resp.Body)
-						_ = outFile.Close()
-						if errCopy == nil && written > 10000 {
-							savedDirect = true
-							fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[DOWNLOAD] Tersimpan (%d KB): %s", written/1024, fileName)})
+			fa.emit("log", LogEntry{Level: "info", Message: "[DOWNLOAD] Mengunduh MP4 langsung via Go HTTP (dengan Cookie Chrome, tanpa CORS)..."})
+			var cookieHeader string
+			var ua string
+			_ = chromedp.Run(tabCtx, chromedp.ActionFunc(func(cctx context.Context) error {
+				if cookies, errC := network.GetCookies().WithURLs([]string{foundVideoSrc, "https://flow.google.com", "https://labs.google"}).Do(cctx); errC == nil && len(cookies) > 0 {
+					parts := make([]string, 0, len(cookies))
+					seen := map[string]bool{}
+					for _, ck := range cookies {
+						if ck.Name != "" && !seen[ck.Name] {
+							seen[ck.Name] = true
+							parts = append(parts, ck.Name+"="+ck.Value)
 						}
+					}
+					cookieHeader = strings.Join(parts, "; ")
+				}
+				return nil
+			}))
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`navigator.userAgent`, &ua))
+
+			httpClient := &http.Client{Timeout: 90 * time.Second}
+			if req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, foundVideoSrc, nil); errReq == nil {
+				if cookieHeader != "" {
+					req.Header.Set("Cookie", cookieHeader)
+				}
+				req.Header.Set("Referer", "https://flow.google.com/")
+				if ua != "" {
+					req.Header.Set("User-Agent", ua)
+				}
+				if resp, errH := httpClient.Do(req); errH == nil {
+					defer resp.Body.Close()
+					if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+						if outFile, errF := os.Create(localPath); errF == nil {
+							written, errCopy := io.Copy(outFile, resp.Body)
+							_ = outFile.Close()
+							if errCopy == nil && written > 10000 {
+								savedDirect = true
+								fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[DOWNLOAD] Tersimpan (%d KB): %s", written/1024, fileName)})
+							}
+						}
+					} else {
+						fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf("[DOWNLOAD] Go HTTP status %d — mencoba unduh native Chrome...", resp.StatusCode)})
+					}
+				} else {
+					fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf("[DOWNLOAD] Go HTTP gagal (%v) — mencoba unduh native Chrome...", errH)})
+				}
+			}
+		}
+
+		// Tier 2: Native Chrome <a download> into CDP stageDir (zero CORS, uses full browser session!)
+		if !savedDirect {
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				const a = document.createElement('a');
+				a.href = %q;
+				a.download = 'flow_video.mp4';
+				a.rel = 'noopener';
+				document.body.appendChild(a);
+				a.click();
+				setTimeout(() => a.remove(), 500);
+			})()`, foundVideoSrc), nil))
+
+			nativeDeadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(nativeDeadline) {
+				if err := sleepCtx(ctx, 700*time.Millisecond); err != nil {
+					return GenerationResult{}, err
+				}
+				entries, _ := os.ReadDir(stageDir)
+				inProgress := false
+				var doneFile string
+				for _, e := range entries {
+					if e.IsDir() {
+						continue
+					}
+					n := e.Name()
+					low := strings.ToLower(n)
+					if strings.HasSuffix(low, ".crdownload") || strings.HasSuffix(low, ".tmp") {
+						inProgress = true
+						continue
+					}
+					if strings.HasSuffix(low, ".mp4") || strings.HasSuffix(low, ".webm") {
+						if info, errS := e.Info(); errS == nil && info.Size() > 10000 {
+							doneFile = filepath.Join(stageDir, n)
+						}
+					}
+				}
+				if doneFile != "" && !inProgress {
+					if copyFile(doneFile, localPath) == nil {
+						_ = os.Remove(doneFile)
+						savedDirect = true
+						if stInfo, errI := os.Stat(localPath); errI == nil {
+							fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[DOWNLOAD] Tersimpan via Chrome (%d KB): %s", stInfo.Size()/1024, fileName)})
+						}
+						break
 					}
 				}
 			}
@@ -3019,7 +3260,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		if !savedDirect {
 			var b64 string
 			fetchJS := fmt.Sprintf(`(async () => {
-				const resp = await fetch(%q);
+				const resp = await fetch(%q, { credentials: 'include' });
 				if (!resp.ok) throw new Error('HTTP ' + resp.status);
 				const blob = await resp.blob();
 				return await new Promise((resolve, reject) => {
@@ -3035,7 +3276,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					return p.WithAwaitPromise(true)
 				}),
 			); err != nil || len(b64) < 100 {
-				return GenerationResult{}, fmt.Errorf("Video selesai di Flow tapi gagal mengunduh bytes video: %v", err)
+				return GenerationResult{}, fmt.Errorf("%w: video selesai di Flow tapi gagal mengunduh bytes (%v) — klik Generate lagi untuk lanjut unduh tanpa ulang", ErrResumePendingVideo, err)
 			}
 
 			rawBytes, err := base64.StdEncoding.DecodeString(b64)
@@ -3056,4 +3297,253 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		ActualCreditsCost:     effectiveCreditsCost,
 		UsedFallbackNative720: usedFallbackNative720,
 	}, nil
+}
+
+// tryResumeExistingProject opens a previously submitted Flow project URL on the same account
+// and either immediately downloads an already-finished video OR continues waiting for an active render,
+// completely avoiding re-generating from scratch and wasting credits!
+// Returns (result, handled, err). If handled == false, caller should clear FlowProjectURL and start fresh.
+func (fa *FlowAutomation) tryResumeExistingProject(
+	ctx context.Context,
+	tabCtx context.Context,
+	card Card,
+	acc Account,
+	cfg FlowConfig,
+	settings Settings,
+	onProgress ProgressFunc,
+) (GenerationResult, bool, error) {
+	if err := chromedp.Run(tabCtx, chromedp.Navigate(card.FlowProjectURL)); err != nil {
+		return GenerationResult{}, false, nil
+	}
+	fa.bm.waitFlowLoaded(tabCtx, 15*time.Second)
+	if err := sleepCtx(ctx, 2000*time.Millisecond); err != nil {
+		return GenerationResult{}, true, err
+	}
+
+	var curURL string
+	_ = chromedp.Run(tabCtx, chromedp.Location(&curURL))
+	if !strings.Contains(curURL, "/project") {
+		return GenerationResult{}, false, nil
+	}
+
+	probeProjectJS := `(() => {
+		const videos = Array.from(document.querySelectorAll('video'))
+			.filter(v => { const r = v.getBoundingClientRect(); return r.width > 80 && r.height > 80 && r.top > 50; })
+			.map(v => v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '')
+			.filter(Boolean);
+		const finishedSet = new Set();
+		const generatingSet = new Set();
+		let flowPct = '';
+		for (const v of Array.from(document.querySelectorAll('video'))) {
+			const r = v.getBoundingClientRect();
+			if (r.width > 80 && r.height > 80 && r.top > 50 && r.left < window.innerWidth * 0.68) {
+				finishedSet.add(v);
+			}
+		}
+		for (const el of Array.from(document.querySelectorAll('*'))) {
+			if (el.children.length > 0) continue;
+			const t = (el.textContent || '').trim().toLowerCase();
+			if (t !== 'play_circle' && t !== 'play_circle_outline' && t !== 'play_circle_filled') continue;
+			const r0 = el.getBoundingClientRect();
+			if (r0.width <= 0 || r0.height <= 0 || r0.top < 50 || r0.left >= window.innerWidth * 0.68) continue;
+			let cur = el.parentElement;
+			for (let i = 0; i < 7 && cur; i++) {
+				const r = cur.getBoundingClientRect();
+				if (r.width >= 100 && r.height >= 100 && r.width <= 720 && r.height <= 800) {
+					const cardTxt = cur.innerText || '';
+					const pm = cardTxt.match(/\b(\d{1,3})%/);
+					if (!pm) finishedSet.add(cur);
+					else { generatingSet.add(cur); if (!flowPct) flowPct = pm[1] + '%'; }
+					break;
+				}
+				cur = cur.parentElement;
+			}
+		}
+		let hasLoading = false;
+		for (const el of Array.from(document.querySelectorAll('[role="progressbar"], progress, svg.animate-spin, [class*="shimmer" i], [class*="skeleton" i], [class*="spinner" i]'))) {
+			const r = el.getBoundingClientRect();
+			if (r.width >= 16 && r.height >= 16 && r.top > 50 && r.left < window.innerWidth * 0.68) {
+				hasLoading = true;
+				break;
+			}
+		}
+		const bodyLow = (document.body ? document.body.innerText : '').toLowerCase();
+		const hasError = bodyLow.includes('terjadi error') || bodyLow.includes('something went wrong') ||
+			bodyLow.includes('failed to generate') || bodyLow.includes('gagal membuat') ||
+			bodyLow.includes('melanggar kebijakan') || bodyLow.includes('violates');
+		return { videos, playCards: finishedSet.size, generatingCards: generatingSet.size, flowPct, hasLoading, hasError };
+	})()`
+
+	type projProbe struct {
+		Videos          []string `json:"videos"`
+		PlayCards       int      `json:"playCards"`
+		GeneratingCards int      `json:"generatingCards"`
+		FlowPct         string   `json:"flowPct"`
+		HasLoading      bool     `json:"hasLoading"`
+		HasError        bool     `json:"hasError"`
+	}
+	var st projProbe
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(probeProjectJS, &st))
+
+	hasReadyVideo := len(st.Videos) > 0 || st.PlayCards > 0
+	isStillRendering := !hasReadyVideo && (st.GeneratingCards > 0 || st.FlowPct != "" || st.HasLoading)
+
+	if !hasReadyVideo && !isStillRendering {
+		fa.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("[RESUME] Project Flow lama Kartu #%d belum ada video (error=%v) — mulai generate bersih...", card.Slot, st.HasError),
+		})
+		return GenerationResult{}, false, nil
+	}
+
+	// Prepare CDP download staging & network listener
+	stageDir := filepath.Join(fa.store.DataDir, "cdp_dl", fmt.Sprintf("card_%d", card.Slot))
+	_ = os.RemoveAll(stageDir)
+	_ = os.MkdirAll(stageDir, 0o755)
+	_ = chromedp.Run(tabCtx, cdpbrowser.SetDownloadBehavior(cdpbrowser.SetDownloadBehaviorBehaviorAllow).WithDownloadPath(stageDir))
+
+	var netVidMu sync.Mutex
+	var netVideoURL string
+	_ = chromedp.Run(tabCtx, network.Enable())
+	chromedp.ListenTarget(tabCtx, func(ev any) {
+		if respEv, ok := ev.(*network.EventResponseReceived); ok && respEv.Response != nil {
+			mime := strings.ToLower(respEv.Response.MimeType)
+			u := respEv.Response.URL
+			lu := strings.ToLower(u)
+			if (strings.Contains(mime, "video/mp4") || strings.Contains(mime, "video/webm") || strings.Contains(lu, ".mp4")) &&
+				!strings.Contains(lu, "intro") && !strings.Contains(lu, "promo") && !strings.Contains(lu, "hero") {
+				netVidMu.Lock()
+				netVideoURL = u
+				netVidMu.Unlock()
+			}
+		}
+	})
+
+	var foundVideoSrc string
+	if len(st.Videos) > 0 {
+		foundVideoSrc = st.Videos[0]
+	}
+
+	if hasReadyVideo {
+		fa.emit("log", LogEntry{
+			Level:   "success",
+			Message: fmt.Sprintf("[RESUME] Video Kartu #%d SUDAH JADI di Flow! Langsung lanjut unduh tanpa generate ulang (0 kredit render tambahan).", card.Slot),
+		})
+		onProgress(92, "Video sudah jadi di Flow — langsung lanjut unduh...")
+	} else {
+		fa.emit("log", LogEntry{
+			Level:   "info",
+			Message: fmt.Sprintf("[RESUME] Video Kartu #%d masih dirender di Flow (%s) — lanjut menunggu tanpa generate ulang (0 kredit tambahan)...", card.Slot, st.FlowPct),
+		})
+		resumeWait := 210 * time.Second
+		start := time.Now()
+		stableTicks := 0
+		for time.Since(start) < resumeWait {
+			if err := sleepCtx(ctx, 2500*time.Millisecond); err != nil {
+				return GenerationResult{}, true, err
+			}
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(probeProjectJS, &st))
+			netVidMu.Lock()
+			if netVideoURL != "" {
+				foundVideoSrc = netVideoURL
+			}
+			netVidMu.Unlock()
+			if len(st.Videos) > 0 {
+				foundVideoSrc = st.Videos[0]
+			}
+			if foundVideoSrc != "" || (st.PlayCards > 0 && st.GeneratingCards == 0) {
+				stableTicks++
+				if foundVideoSrc != "" || stableTicks >= 2 {
+					hasReadyVideo = true
+					break
+				}
+			} else {
+				stableTicks = 0
+			}
+			if st.HasError && st.GeneratingCards == 0 && !st.HasLoading && st.PlayCards == 0 {
+				fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf("[RESUME] Render sebelumnya di Flow ternyata error — mulai bersih...")})
+				return GenerationResult{}, false, nil
+			}
+			elapsed := int(time.Since(start).Seconds())
+			pct := 70 + int((float64(elapsed)/resumeWait.Seconds())*22)
+			if pct > 92 {
+				pct = 92
+			}
+			if st.FlowPct != "" {
+				onProgress(pct, fmt.Sprintf("Lanjut tunggu render Flow %s (%ds)", st.FlowPct, elapsed))
+			} else {
+				onProgress(pct, fmt.Sprintf("Lanjut tunggu render Flow... (%ds)", elapsed))
+			}
+		}
+		if !hasReadyVideo && foundVideoSrc == "" {
+			return GenerationResult{}, true, fmt.Errorf("%w: video masih belum selesai setelah lanjut tunggu (%ds)", ErrResumePendingVideo, int(resumeWait.Seconds()))
+		}
+		fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[RESUME] Video Kartu #%d selesai! Langsung lanjut unduh...", card.Slot)})
+		_ = sleepCtx(ctx, 1800*time.Millisecond)
+	}
+
+	preset := PresetByID(card.Model)
+	wantUpscale := card.DownloadUpscale
+	usedFallback720 := false
+	if card.Model == "omniflash-1.2" && acc.PlanTier == "free" {
+		wantUpscale = false
+		usedFallback720 = true
+	}
+	// Render credits were ALREADY paid on the previous run; only download upscale (+1 cr) may be spent now.
+	extraCredits := 0
+	if wantUpscale {
+		extraCredits = preset.DownloadCredits
+		if extraCredits <= 0 {
+			extraCredits = 1
+		}
+	}
+
+	res, err := fa.downloadFlowVideo(ctx, tabCtx, card, settings, stageDir, map[string]bool{}, &netVidMu, &netVideoURL, foundVideoSrc, wantUpscale, extraCredits, usedFallback720, onProgress)
+	return res, true, err
+}
+
+// dismissLowCreditWarningBanner closes Google Flow's "Kredit Google Flow Anda hampir habis / credits are running low"
+// banner by clicking its X (close) button so accounts with remaining credits (e.g. 55 cr) continue cleanly.
+func (fa *FlowAutomation) dismissLowCreditWarningBanner(ctx context.Context, tabCtx context.Context) {
+	var closeBtn struct {
+		Found bool    `json:"found"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+		const needles = ['hampir habis', 'running low', 'almost out of credits', 'tambah poin ai', 'akan direset setiap bulan', 'reset every month'];
+		const containers = Array.from(document.querySelectorAll('div, section, aside, [role="alert"], [role="status"]')).filter(el => {
+			const r = el.getBoundingClientRect();
+			if (r.width < 180 || r.height < 40 || r.height > 320 || r.top < 30 || r.top > 380) return false;
+			const t = (el.innerText || '').toLowerCase();
+			if (t.length > 500) return false;
+			return needles.some(n => t.includes(n));
+		});
+		if (containers.length === 0) return { found: false, x: 0, y: 0 };
+		// Pick the tightest (smallest area) banner container
+		containers.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+		const banner = containers[0];
+		const btns = Array.from(banner.querySelectorAll('button, [role="button"]')).filter(b => {
+			const r = b.getBoundingClientRect();
+			return r.width > 12 && r.height > 12 && r.width < 80 && r.height < 80;
+		});
+		let target = btns.find(b => {
+			const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+			return t.includes('close') || t.includes('tutup') || t.includes('dismiss') || t.trim() === '×' || t.trim() === 'x';
+		});
+		if (!target && btns.length > 0) {
+			// Fallback: rightmost small icon button inside the warning banner is the X close button
+			btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+			target = btns[0];
+		}
+		if (!target) return { found: false, x: 0, y: 0 };
+		const r = target.getBoundingClientRect();
+		target.click();
+		return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	})()`, &closeBtn))
+	if closeBtn.Found {
+		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(closeBtn.X, closeBtn.Y))
+		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Menutup banner peringatan "kredit hampir habis" (×) — lanjut proses render...`})
+		_ = sleepCtx(ctx, 300*time.Millisecond)
+	}
 }

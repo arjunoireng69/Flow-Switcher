@@ -46,6 +46,7 @@ type QueueManager struct {
 	failedSeq          map[int]int             // slot -> preserved sequence number if that card failed, so retry fills the exact gap!
 	cardTriedAccounts  map[int]map[string]bool // slot -> accounts that already failed/had insufficient credits in this run
 	creditBlockedUntil map[string]time.Time    // accountID -> temporarily skipped across ALL cards after Flow rejects it for credits
+	errorCooldownUntil map[string]time.Time    // accountID -> short 5m cooldown after Flow returns "Terjadi error / Coba lagi" so healthy accounts run first
 	batchUsage         map[string]*batchAccountUsage
 	batchStartTime    time.Time
 	stopRequested     bool
@@ -71,6 +72,7 @@ func NewQueueManager(store *Store, bm *BrowserManager, flow *FlowAutomation, emi
 		failedSeq:          map[int]int{},
 		cardTriedAccounts:  map[int]map[string]bool{},
 		creditBlockedUntil: map[string]time.Time{},
+		errorCooldownUntil: map[string]time.Time{},
 		batchUsage:         map[string]*batchAccountUsage{},
 	}
 }
@@ -168,6 +170,19 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		return Account{}, false, fmt.Errorf(`Belum ada akun Flow! Tambah minimal 1 akun di sidebar kiri lalu klik "Login".`)
 	}
 
+	// Priority RESUME lock: if this card ALREADY submitted a render to a Flow project URL on a specific account,
+	// ALWAYS re-open that exact account first (regardless of remaining render credits!) so we can check & download
+	// the existing video without spending render credits all over again!
+	if strings.TrimSpace(card.FlowProjectURL) != "" && strings.TrimSpace(card.FlowProjectAccID) != "" && !tried[card.FlowProjectAccID] {
+		if owner, ok := qm.store.GetAccountByID(card.FlowProjectAccID); ok {
+			if qm.busyAccounts[owner.ID] != 0 {
+				return Account{}, false, nil
+			}
+			qm.busyAccounts[owner.ID] = card.Slot
+			return owner, true, nil
+		}
+	}
+
 	// Manual mode: respect the card's explicitly pinned account (if set and not "auto"),
 	// UNLESS it already failed/was tried or its known credits are below requirement (when AutoRotateAccount is on, auto-switch!).
 	if settings.RenderMode == "manual" && card.AccountID != "" && card.AccountID != "auto" {
@@ -208,6 +223,10 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 		until, ok := qm.creditBlockedUntil[id]
 		return ok && now.Before(until)
 	}
+	isErrorCooling := func(id string) bool {
+		until, ok := qm.errorCooldownUntil[id]
+		return ok && now.Before(until)
+	}
 
 	isEligible := func(a Account) bool {
 		if tried[a.ID] || isCreditBlocked(a.ID) {
@@ -242,6 +261,11 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 	if len(freeCandidates) > 0 {
 		sort.SliceStable(freeCandidates, func(i, j int) bool {
 			ai, aj := freeCandidates[i], freeCandidates[j]
+			// 0) Always prefer healthy accounts over accounts currently on error cooldown (e.g. recently hit "Terjadi error. Coba lagi.")
+			aiCool, ajCool := isErrorCooling(ai.ID), isErrorCooling(aj.ID)
+			if aiCool != ajCool {
+				return !aiCool
+			}
 			// 1) Prefer accounts with known sufficient credits over unverified 0-credit accounts
 			aiKnown := ai.Credits >= effectiveCostForAccount(card, ai)
 			ajKnown := aj.Credits >= effectiveCostForAccount(card, aj)
@@ -340,13 +364,15 @@ func (qm *QueueManager) ClearFailedSeq(slot int) {
 	qm.mu.Unlock()
 }
 
-// ClearAccountCreditBlock lifts the temporary batch credit-exhaustion skip for an account (e.g. after manual Sync or Edit).
+// ClearAccountCreditBlock lifts the temporary batch credit-exhaustion skip & error cooldown for an account (e.g. after manual Sync or Edit).
 func (qm *QueueManager) ClearAccountCreditBlock(accountID string) {
 	qm.mu.Lock()
 	if accountID == "" {
 		qm.creditBlockedUntil = map[string]time.Time{}
+		qm.errorCooldownUntil = map[string]time.Time{}
 	} else {
 		delete(qm.creditBlockedUntil, accountID)
+		delete(qm.errorCooldownUntil, accountID)
 	}
 	qm.mu.Unlock()
 }
@@ -940,6 +966,15 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 			res, err = qm.flow.RunLiveGeneration(ctx, card, acc, onProgress)
 		}
 
+		// NEVER auto-switch to another account and double-spend credits if the video was ALREADY submitted/rendering on Flow!
+		if err != nil && errors.Is(err, ErrResumePendingVideo) {
+			qm.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf(`[HEMAT KREDIT] Kartu #%d tidak diulang dari awal karena sudah masuk proses di Flow (%s). Klik Generate / Generate All lagi untuk lanjut cek & unduh otomatis.`, slot, acc.Name),
+			})
+			break
+		}
+
 		// Auto-switch to another highest-credit account on ANY account/render/upload/timeout/credit error
 		// (never switch if user explicitly canceled or stopped the queue).
 		// Always allow auto-switch when AutoRotateAccount is enabled OR when the card dropdown is set to "Auto-Switch Kredit".
@@ -950,6 +985,10 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		if err != nil && !errors.Is(err, ErrEmptyPrompt) && ctx.Err() == nil && !stopped && canAutoSwitch {
 			isCreditErr := errors.Is(err, ErrInsufficientCredits)
 			if !isCreditErr {
+				// Put glitchy account on a 5-minute deprioritized cooldown so OTHER cards immediately pick healthy accounts first!
+				qm.mu.Lock()
+				qm.errorCooldownUntil[acc.ID] = time.Now().Add(5 * time.Minute)
+				qm.mu.Unlock()
 				genericErrSwitches++
 				if genericErrSwitches > 5 {
 					err = fmt.Errorf("%v (sudah dicoba di %d akun berbeda)", err, len(triedAccounts))
@@ -1035,6 +1074,7 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 	}
 	qm.mu.Lock()
 	delete(qm.failedSeq, slot)
+	delete(qm.errorCooldownUntil, acc.ID)
 	qm.mu.Unlock()
 
 	finalPath := res.LocalPath
@@ -1150,6 +1190,8 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		c.VideoLocalPath = finalPath
 		c.VideoURL = fmt.Sprintf("/media/videos/%d?t=%d", slot, time.Now().UnixMilli())
 		c.Downloaded = downloaded
+		c.FlowProjectURL = ""
+		c.FlowProjectAccID = ""
 		c.CompletedAt = time.Now().Format(time.RFC3339)
 		c.Error = ""
 	})

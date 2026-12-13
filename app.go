@@ -401,7 +401,7 @@ func (a *App) PickCardImagesBulk() ([]internal.Card, error) {
 		return nil, fmt.Errorf("context belum siap")
 	}
 	paths, err := wailsRuntime.OpenMultipleFilesDialog(a.ctx, wailsRuntime.OpenDialogOptions{
-		Title: "Pilih 1–5 Gambar Produk",
+		Title: "Pilih 1–10 Gambar Produk",
 		Filters: []wailsRuntime.FileFilter{
 			{DisplayName: "Gambar (*.png;*.jpg;*.jpeg;*.webp)", Pattern: "*.png;*.jpg;*.jpeg;*.webp"},
 		},
@@ -468,6 +468,8 @@ func (a *App) PickCardImagesBulk() ([]internal.Card, error) {
 			c.VideoURL = ""
 			c.VideoLocalPath = ""
 			c.Downloaded = false
+			c.FlowProjectURL = ""
+			c.FlowProjectAccID = ""
 		})
 		a.queue.ClearFailedSeq(slot)
 		loaded++
@@ -528,6 +530,8 @@ func (a *App) UploadCardImage(slot int, fileName, base64Data string) (internal.C
 		c.VideoURL = ""
 		c.VideoLocalPath = ""
 		c.Downloaded = false
+		c.FlowProjectURL = ""
+		c.FlowProjectAccID = ""
 	})
 	if err != nil {
 		return internal.Card{}, err
@@ -553,6 +557,8 @@ func (a *App) RemoveCardImage(slot int) (internal.Card, error) {
 			c.VideoURL = ""
 			c.VideoLocalPath = ""
 			c.Downloaded = false
+			c.FlowProjectURL = ""
+			c.FlowProjectAccID = ""
 		}
 	})
 	if err != nil {

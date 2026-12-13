@@ -28,8 +28,8 @@ func TestSequentialQueueAndAutoRotate(t *testing.T) {
 	qm := NewQueueManager(store, bm, flow, emit)
 
 	cards := store.GetCards()
-	if len(cards) != 5 {
-		t.Fatalf("expected 5 cards, got %d", len(cards))
+	if len(cards) != 10 {
+		t.Fatalf("expected 10 cards, got %d", len(cards))
 	}
 	if cards[0].Model != "omniflash-1.2" ||
 		cards[0].SourceMode != "Bahan" ||
@@ -572,6 +572,14 @@ func TestCreditErrorDetectionAndBatchAccountSkip(t *testing.T) {
 	if isCreditErrorText("Would you like to generate it at 720p instead?") {
 		t.Fatalf("expected normal confirmation question NOT to match credit error")
 	}
+	for _, warnBanner := range []string{
+		"Kredit Google Flow Anda hampir habis. Kredit Anda akan direset setiap bulan. Anda dapat melakukan isi ulang untuk menambah kredit sekarang. Tambah poin AI",
+		"Your Google Flow credits are running low. Your credits reset every month. You can top up to get more credits now.",
+	} {
+		if isCreditErrorText(warnBanner) {
+			t.Fatalf("expected dismissible low-credit warning banner NOT to be treated as out-of-credits error: %q", warnBanner)
+		}
+	}
 
 	tmp := t.TempDir()
 	store := NewStore(tmp, tmp+"/data")
@@ -637,5 +645,153 @@ func TestCreditErrorDetectionAndBatchAccountSkip(t *testing.T) {
 	}
 	if c1.UsedAccountName != "good@example.com" || c2.UsedAccountName != "good@example.com" {
 		t.Fatalf("expected both cards to use good@example.com, got c1=%s c2=%s", c1.UsedAccountName, c2.UsedAccountName)
+	}
+}
+
+func TestResumePendingFlowProjectNeverDoubleSpends(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	accA := store.AddAccount("Acc A", "acca@example.com", 50, "")
+	accB := store.AddAccount("Acc B", "accb@example.com", 1000, "")
+	for _, id := range []string{accA.ID, accB.ID} {
+		_, _ = store.UpdateAccount(id, func(a *Account) {
+			a.Status = "logged_in"
+			a.PlanTier = "pro"
+			a.CreditsSynced = true
+		})
+	}
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoDownload = true
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img1 := writeDummyTestImage(t, tmp, "Sport_Shorts.png")
+	_, _ = store.UpdateCard(1, func(c *Card) {
+		c.ImagePath = img1
+		c.ProductName = "Sport Shorts"
+		c.FlowProjectURL = "https://flow.google.com/project/existing-render-123"
+		c.FlowProjectAccID = accA.ID
+	})
+
+	var usedAccounts []string
+	callNum := 0
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		callNum++
+		usedAccounts = append(usedAccounts, acc.Name)
+		if callNum == 1 {
+			// Simulate download stall after video already rendered -> MUST NOT switch to accB!
+			return GenerationResult{}, fmt.Errorf("%w: download macet sementara", ErrResumePendingVideo)
+		}
+		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
+		_ = os.WriteFile(outPath, []byte("resumed-mp4"), 0o644)
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 1}, nil
+	}
+
+	// Run 1: must pick accA (owner of existing FlowProjectURL) and stop cleanly without switching to accB!
+	if _, err := qm.EnqueueSingle(1); err != nil {
+		t.Fatalf("run 1 enqueue failed: %v", err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		if !qm.GetStatus().IsRunning && c1.Status == "error" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(usedAccounts) != 1 || usedAccounts[0] != "acca@example.com" {
+		t.Fatalf("expected ONLY acca@example.com tried on ErrResumePendingVideo (no double-spend switch to accB!), got %v", usedAccounts)
+	}
+	c1Mid, _ := store.GetCard(1)
+	if c1Mid.FlowProjectURL != "https://flow.google.com/project/existing-render-123" {
+		t.Fatalf("expected FlowProjectURL preserved for resume, got %q", c1Mid.FlowProjectURL)
+	}
+
+	// Run 2: user clicks Generate again -> must STILL pick accA to resume download & then clear FlowProjectURL!
+	if _, err := qm.EnqueueSingle(1); err != nil {
+		t.Fatalf("run 2 enqueue failed: %v", err)
+	}
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		if !qm.GetStatus().IsRunning && c1.Status == "completed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(usedAccounts) != 2 || usedAccounts[1] != "acca@example.com" {
+		t.Fatalf("expected resume run to pick acca@example.com, got %v", usedAccounts)
+	}
+	c1End, _ := store.GetCard(1)
+	if c1End.Status != "completed" || c1End.FlowProjectURL != "" || c1End.FlowProjectAccID != "" {
+		t.Fatalf("expected completed card with cleared resume pointers, got status=%q url=%q acc=%q", c1End.Status, c1End.FlowProjectURL, c1End.FlowProjectAccID)
+	}
+}
+
+func TestGlitchyAccountDeprioritizedForOtherCards(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	glitchy := store.AddAccount("Glitchy", "tatang@example.com", 1000, "")
+	healthy := store.AddAccount("Healthy", "tarmiyatun@example.com", 500, "")
+	for _, id := range []string{glitchy.ID, healthy.ID} {
+		_, _ = store.UpdateAccount(id, func(a *Account) {
+			a.Status = "logged_in"
+			a.PlanTier = "pro"
+			a.CreditsSynced = true
+		})
+	}
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoDownload = true
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img1 := writeDummyTestImage(t, tmp, "P1.png")
+	img2 := writeDummyTestImage(t, tmp, "P2.png")
+	_, _ = store.UpdateCard(1, func(c *Card) { c.ImagePath = img1; c.ProductName = "P1" })
+	_, _ = store.UpdateCard(2, func(c *Card) { c.ImagePath = img2; c.ProductName = "P2" })
+
+	glitchyHits := 0
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		if acc.Name == "tatang@example.com" {
+			glitchyHits++
+			return GenerationResult{}, fmt.Errorf("Google Flow error: Terjadi error. Coba lagi.")
+		}
+		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
+		_ = os.WriteFile(outPath, []byte("ok-mp4"), 0o644)
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 11}, nil
+	}
+
+	if _, err := qm.EnqueueAllSequential(); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		c2, _ := store.GetCard(2)
+		if !qm.GetStatus().IsRunning && c1.Status == "completed" && c2.Status == "completed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if glitchyHits != 1 {
+		t.Fatalf("expected glitchy account tried ONCE on Card 1 then deprioritized for Card 2, got %d hits", glitchyHits)
 	}
 }

@@ -533,11 +533,11 @@
     const dlRes = preset?.defaultResolution || s.defaultResolution || '720p';
     const isUpscale = preset ? Boolean(preset.downloadUpscale) : Boolean(s.defaultDownloadUpscale);
     const renderCr = preset?.renderCredits ?? s.defaultRenderCredits ?? 10;
-    const dlCr = preset?.downloadCredits ?? s.defaultDownloadCredits ?? (isUpscale ? 1 : 0);
+    const dlCr = preset?.downloadCredits ?? s.defaultDownloadCredits ?? 0;
     const cr = preset?.defaultCredits || s.defaultCreditsCost || renderCr + dlCr;
     const outCnt = preset?.outputCount || s.defaultOutputCount || 1;
     const dlLabel = isUpscale
-      ? `Download: ${dlRes} Resolusi ditingkatkan (+${dlCr} kredit)`
+      ? (dlCr > 0 ? `Download: ${dlRes} Resolusi ditingkatkan (+${dlCr} kredit)` : `Download: ${dlRes} Resolusi ditingkatkan (gratis / 0 cr)`)
       : `Download: ${dlRes} Ukuran asli`;
     const crLabel = dlCr > 0 ? `${cr} kredit / video (${renderCr}+${dlCr})` : `${cr} kredit / video`;
 
@@ -604,7 +604,7 @@
   // --- VIEW 1: HOME HUB ---
   function renderHomeHub() {
     const accounts = state.accounts || [];
-    const costEach = Number(state.settings.defaultCreditsCost) || 11;
+    const costEach = Number(state.settings.defaultCreditsCost) || 10;
     const loggedIn = accounts.filter((a) => a.status === 'logged_in').length;
     const totalCredits = accounts.reduce(
       (sum, a) => sum + (a.creditsSynced ? Number(a.credits || 0) : 0),
@@ -678,7 +678,7 @@
     const grid = document.getElementById('accountsGrid');
     const meta = document.getElementById('accPageMeta');
     const accounts = state.accounts || [];
-    const costEach = Number(state.settings.defaultCreditsCost) || 11;
+    const costEach = Number(state.settings.defaultCreditsCost) || 10;
     const workers = state.queue?.accountWorkers || {};
 
     const loggedIn = accounts.filter((a) => a.status === 'logged_in').length;
@@ -729,9 +729,15 @@
           : 'Belum sync';
         const tierBadge =
           acc.planTier === 'pro'
-            ? '<span class="tier-tag pro" title="Akun Pro: hemat 11 cr (360p → 720p upscale)">PRO</span>'
+            ? '<span class="tier-tag pro" title="Akun Pro: hemat 10 cr (360p → 720p upscale)">PRO</span>'
             : acc.planTier === 'free'
             ? '<span class="tier-tag free" title="Akun Non-Pro: otomatis pakai Omni 1.2 720p Native (30 cr)">NON-PRO</span>'
+            : '';
+        const modeBadge =
+          acc.uiMode === 'mode_a'
+            ? '<span class="tier-tag pro" title="Mode A (Composer Langsung): stabil & diprioritaskan otomatis">MODE A</span>'
+            : acc.uiMode === 'mode_b'
+            ? '<span class="tier-tag free" title="Mode B (Panel Agen): dipakai sebagai cadangan jika Mode A penuh/habis">AGEN</span>'
             : '';
 
         return `
@@ -740,7 +746,7 @@
               <div class="acc-ident">
                 <span class="status-dot ${escapeHtml(acc.status || 'idle')}"></span>
                 <span class="acc-email" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
-                ${tierBadge}
+                ${tierBadge}${modeBadge}
               </div>
               <div class="acc-icon-btns">
                 <button type="button" class="icon-mini" data-acc-act="edit" data-id="${acc.id}">Edit</button>
@@ -979,7 +985,7 @@
     const savedCount = cards.filter((c) => Boolean(c.imagePath) && c.status === 'completed' && c.downloaded).length;
     const readyCount = cards.filter((c) => Boolean(c.imagePath) && !(c.status === 'completed' && c.downloaded)).length;
     const doneCount = cards.filter((c) => c.status === 'completed' && c.videoFileName).length;
-    const costEach = Number(state.settings.defaultCreditsCost) || 11;
+    const costEach = Number(state.settings.defaultCreditsCost) || 10;
     const runningSlots = state.queue?.runningSlots || [];
     const pendingSlots = state.queue?.pendingSlots || [];
     const running = Boolean(state.queue?.isRunning);
@@ -1506,8 +1512,8 @@
         defaultSourceMode: preset?.flowSourceMode || 'Bahan',
         defaultDuration: preset?.defaultDuration || 10,
         defaultRenderCredits: preset?.renderCredits ?? 10,
-        defaultDownloadCredits: preset?.downloadCredits ?? 1,
-        defaultCreditsCost: preset?.defaultCredits || 11,
+        defaultDownloadCredits: preset?.downloadCredits ?? 0,
+        defaultCreditsCost: preset?.defaultCredits || 10,
         defaultAspectRatio: curRatio,
         defaultRenderResolution: preset?.renderResolution || '360p',
         defaultResolution: preset?.defaultResolution || '720p',

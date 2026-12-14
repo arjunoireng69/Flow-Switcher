@@ -726,8 +726,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 	usedFallbackNative720 := false
 
-	// If this account is ALREADY known to be Non-Pro ("free") and user chose the 11-credit 360p->720p Omni 1.2 preset:
-	// Non-Pro accounts cannot use 360p+upscale (11 cr) -> automatically fall back to Omni 1.2 Flash 720p Native (30 cr)!
+	// If this account is ALREADY known to be Non-Pro ("free") and user chose the 10-credit 360p->720p Omni 1.2 preset:
+	// Non-Pro accounts cannot use 360p+upscale (10 cr) -> automatically fall back to Omni 1.2 Flash 720p Native (30 cr)!
 	if card.Model == "omniflash-1.2" && strings.EqualFold(renderRes, "360p") && acc.PlanTier == "free" {
 		if acc.CreditsSynced && acc.Credits < 30 {
 			return GenerationResult{}, fmt.Errorf(`%w: akun Non-Pro "%s" butuh 30 kredit untuk Omni 1.2 Flash 720p (sisa %d kredit)`, ErrInsufficientCredits, acc.Name, acc.Credits)
@@ -786,37 +786,137 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	})()`, smartDomHelperJS, pickMainComposerJS), &settingsPill))
 
 	if settingsPill.Found {
+		// Record Mode A (direct bottom composer) on this account so QueueManager automatically prioritizes stable Mode A accounts first!
+		if acc.UIMode != "mode_a" {
+			_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) { a.UIMode = "mode_a" })
+			fa.emit("accounts", fa.store.GetAccounts())
+		}
 		// --- MODE A: Direct Bottom Composer Settings Popover (SS 1) ---
 		// Exact workflow: Video -> Bahan -> 9:16 -> Model (Omni 1.2 Flash) -> 360p -> Durasi (10 Dtk slider/pill) -> x1
 		onProgress(22, fmt.Sprintf("Mengatur Flow: Video • %s • %s • %s • %ddtk • x1...", sourceMode, card.AspectRatio, renderRes, card.Duration))
 		fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Membuka setelan composer ("%s")...`, settingsPill.Text)})
-		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(settingsPill.X, settingsPill.Y))
-		_ = sleepCtx(ctx, 550*time.Millisecond)
+		// Helper: open or re-open the Mode A composer settings popover using fresh pill coordinates + DOM click fallback
+		openModeAPopover := func() {
+			var freshPill struct {
+				Found bool    `json:"found"`
+				X     float64 `json:"x"`
+				Y     float64 `json:"y"`
+			}
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				%s
+				const box = findFlowComposerBox() || document;
+				const pill = Array.from(box.querySelectorAll('button, [role="button"]')).find(b => {
+					const r = b.getBoundingClientRect();
+					if (r.width <= 40 || r.height <= 16) return false;
+					const t = (b.innerText || '').toLowerCase();
+					return t.includes('nano banana') || t.includes('imagen') || t.includes('omni') || t.includes('veo') ||
+						t.includes('crop_16_9') || t.includes('crop_9_16') || t.includes('crop_square') ||
+						((t.includes('video') || t.includes('gambar') || t.includes('image')) &&
+							(t.includes('dtk') || t.includes('sec') || t.includes('720p') || t.includes('360p') || t.includes('x1') || t.includes('x2')));
+				});
+				if (!pill) return { found: false, x: 0, y: 0 };
+				const r = pill.getBoundingClientRect();
+				return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+			})()`, smartDomHelperJS, pickMainComposerJS), &freshPill))
+			if freshPill.Found {
+				settingsPill.X, settingsPill.Y = freshPill.X, freshPill.Y
+			}
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(settingsPill.X, settingsPill.Y))
+			_ = sleepCtx(ctx, 550*time.Millisecond)
+		}
+
+		openModeAPopover()
 
 		durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration)}
 		durTokensJSON, _ := json.Marshal(durTokens)
 
-		// Step A1: Switch from Gambar (Nano Banana) -> Video FIRST and wait 450ms so Video options mount!
+		// Helper: strictly scope all Mode A popover lookups to the ACTUAL open settings popover
+		// (matching only overlays that contain settings text like video/gambar/image/360p/720p/9:16/16:9/omni/veo/nano banana,
+		// NEVER an unrelated tooltip/dialog and NEVER the left sidebar nav "Video" button!).
+		const modeAPopoverScopeJS = `
+			const getPopoverButtons = () => {
+				const isSettingsOverlay = (el) => {
+					const r = el.getBoundingClientRect();
+					if (r.width < 120 || r.height < 60 || r.left < 120) return false;
+					const t = (el.innerText || '').toLowerCase();
+					return t.includes('video') || t.includes('gambar') || t.includes('image') ||
+						t.includes('bahan') || t.includes('ingredients') || t.includes('9:16') ||
+						t.includes('16:9') || t.includes('360p') || t.includes('720p') ||
+						t.includes('omni') || t.includes('veo') || t.includes('nano banana');
+				};
+				const overlays = Array.from(document.querySelectorAll('[data-radix-popper-content-wrapper], [data-radix-menu-content], [role="dialog"], [role="menu"], .cdk-overlay-pane'))
+					.filter(isSettingsOverlay);
+				const scope = overlays.length > 0 ? overlays[overlays.length - 1] : document;
+				return Array.from(scope.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"], [role="combobox"], [role="button"]')).filter(el => {
+					if (el.closest('nav, aside')) return false;
+					const r = el.getBoundingClientRect();
+					return r.width > 20 && r.height > 16 && r.left >= 150 && r.top > 20 && r.bottom < window.innerHeight - 10 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+				});
+			};
+		`
+
+		// Step A1: Switch from Gambar (Nano Banana) -> Video FIRST inside the open popover (NEVER the left sidebar!),
+		// using REAL CDP MouseClickXY so Radix/Material tab switches stick reliably!
 		var videoTabClicked string
-		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-			const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
-				const r = el.getBoundingClientRect();
-				return r.width > 30 && r.height > 18 && r.top > 40 && r.bottom < window.innerHeight - 40 && !el.disabled;
-			});
-			const vid = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === 'video')
-				|| btns.find(b => { const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase(); return t.length < 24 && /\bvideo\b/.test(t) && !t.includes('default'); });
-			if (vid) {
-				const active = vid.getAttribute('aria-selected') === 'true' || vid.getAttribute('aria-pressed') === 'true' || vid.getAttribute('data-state') === 'active' || vid.getAttribute('data-state') === 'on';
-				if (!active) vid.click();
-				return 'Video';
+		clickPopoverVideoTab := func() bool {
+			var vidTarget struct {
+				Found    bool    `json:"found"`
+				Selected bool    `json:"selected"`
+				X        float64 `json:"x"`
+				Y        float64 `json:"y"`
 			}
-			return '';
-		})()`, &videoTabClicked))
-		_ = sleepCtx(ctx, 450*time.Millisecond)
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				const isSelected = (el) =>
+					el.getAttribute('aria-selected') === 'true' ||
+					el.getAttribute('aria-pressed') === 'true' ||
+					el.getAttribute('aria-checked') === 'true' ||
+					el.getAttribute('data-state') === 'active' ||
+					el.getAttribute('data-state') === 'on';
+				const btns = getPopoverButtons();
+				const vid = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === 'video')
+					|| btns.find(b => {
+						const t = (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+						return t.length < 28 && /\bvideo\b/.test(t) && !t.includes('default') && !t.includes('dtk') && !t.includes('nano banana');
+					});
+				if (!vid) return { found: false, selected: false, x: 0, y: 0 };
+				const r = vid.getBoundingClientRect();
+				return { found: true, selected: isSelected(vid), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+			})()`, modeAPopoverScopeJS), &vidTarget))
+			if !vidTarget.Found {
+				return false
+			}
+			if !vidTarget.Selected {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(vidTarget.X, vidTarget.Y))
+				_ = sleepCtx(ctx, 450*time.Millisecond)
+			}
+			videoTabClicked = "Video"
+			return true
+		}
+		if !clickPopoverVideoTab() {
+			// Popover might not have opened on first click (e.g. layout shifted after closing banner); re-click pill & retry!
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				%s
+				const box = findFlowComposerBox() || document;
+				const pill = Array.from(box.querySelectorAll('button, [role="button"]')).find(b => {
+					const t = (b.innerText || '').toLowerCase();
+					return t.includes('nano banana') || t.includes('imagen') || t.includes('omni') || t.includes('veo') || t.includes('crop_');
+				});
+				if (pill) {
+					pill.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+					pill.click();
+				}
+			})()`, smartDomHelperJS, pickMainComposerJS), nil))
+			_ = sleepCtx(ctx, 500*time.Millisecond)
+			_ = clickPopoverVideoTab()
+		}
 
 		// Step A2: Click Bahan (Ingredients) and Aspect Ratio (9:16) BEFORE model dropdown
 		var preModelSummary string
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			%s
 			const isSelected = (el) =>
 				el.getAttribute('aria-selected') === 'true' ||
 				el.getAttribute('aria-pressed') === 'true' ||
@@ -824,10 +924,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				el.getAttribute('data-state') === 'active' ||
 				el.getAttribute('data-state') === 'on';
 			const clickOption = (needles) => {
-				const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
-					const r = el.getBoundingClientRect();
-					return r.width > 20 && r.height > 16 && r.top > 40 && r.bottom < window.innerHeight - 40 && !el.disabled;
-				});
+				const btns = getPopoverButtons();
 				for (const n of needles) {
 					const low = n.toLowerCase();
 					const hit = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === low)
@@ -846,7 +943,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			picked.push(clickOption(%s));
 			picked.push(clickOption([%q]));
 			return picked.filter(Boolean).join(' | ');
-		})()`, string(sourceTokensJSON), card.AspectRatio), &preModelSummary))
+		})()`, modeAPopoverScopeJS, string(sourceTokensJSON), card.AspectRatio), &preModelSummary))
 		_ = sleepCtx(ctx, 300*time.Millisecond)
 
 		// Step A3: Select Model inside the Video settings dropdown (e.g. Omni 1.2 Flash or Veo 3.1 - Lite)
@@ -857,16 +954,17 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			X     float64 `json:"x"`
 			Y     float64 `json:"y"`
 		}
-		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-			const btns = Array.from(document.querySelectorAll('button, [role="combobox"], [role="button"]')).filter(el => {
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			%s
+			const btns = getPopoverButtons().filter(el => {
 				const r = el.getBoundingClientRect();
 				const t = (el.innerText || '').toLowerCase();
-				return r.width > 120 && r.height > 20 && r.top > 60 && r.bottom < window.innerHeight - 40 && (t.includes('omni') || t.includes('veo'));
+				return r.width > 120 && r.height > 20 && (t.includes('omni') || t.includes('veo'));
 			});
 			if (btns.length === 0) return { found: false, label: '', x: 0, y: 0 };
 			const r = btns[0].getBoundingClientRect();
 			return { found: true, label: (btns[0].innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-		})()`, &modelDropdown))
+		})()`, modeAPopoverScopeJS), &modelDropdown))
 
 		if modelDropdown.Found {
 			alreadyMatchedModel := false
@@ -928,16 +1026,14 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 
 		locatePopoverTargetsJS := fmt.Sprintf(`(() => {
+			%s
 			const isSelected = (el) =>
 				el.getAttribute('aria-selected') === 'true' ||
 				el.getAttribute('aria-pressed') === 'true' ||
 				el.getAttribute('aria-checked') === 'true' ||
 				el.getAttribute('data-state') === 'active' ||
 				el.getAttribute('data-state') === 'on';
-			const popoverBtns = () => Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]')).filter(el => {
-				const r = el.getBoundingClientRect();
-				return r.width > 20 && r.height > 16 && r.top > 20 && r.bottom < window.innerHeight - 20 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-			});
+			const popoverBtns = () => getPopoverButtons();
 			const pack = (el, xFrac = 0.5) => {
 				if (!el) return { found: false, selected: false, x: 0, y: 0 };
 				const r = el.getBoundingClientRect();
@@ -1044,9 +1140,14 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				sliderX,
 				sliderY
 			};
-		})()`, string(sourceTokensJSON), string(ratioNeedlesJSON), renderRes, card.Duration, string(durTokensJSON))
+		})()`, modeAPopoverScopeJS, string(sourceTokensJSON), string(ratioNeedlesJSON), renderRes, card.Duration, string(durTokensJSON))
 
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(locatePopoverTargetsJS, &postTargets))
+		if !postTargets.Res.Found && !postTargets.Res720.Found {
+			// Popover may still be animating/mounting its resolution pills; wait briefly and re-scan once
+			_ = sleepCtx(ctx, 500*time.Millisecond)
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(locatePopoverTargetsJS, &postTargets))
+		}
 
 		// Execute real CDP mouse clicks on Bahan, Aspect Ratio (9:16 / 16:9), Render Resolution (360p), and Output (x1)!
 		if postTargets.Source.Found && !postTargets.Source.Selected {
@@ -1066,32 +1167,69 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			_ = sleepCtx(ctx, 180*time.Millisecond)
 		}
 
-		// If Durasi is a Radix [role="slider"] and not yet at card.Duration, nudge it via keyboard arrows!
-		if postTargets.SliderFound && postTargets.SliderCur > 0 && postTargets.SliderCur != card.Duration {
-			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.SliderX, postTargets.SliderY))
-			_ = sleepCtx(ctx, 180*time.Millisecond)
-			curDur := postTargets.SliderCur
-			for step := 0; step < 12 && curDur != card.Duration; step++ {
-				key := kb.ArrowRight
-				if curDur > card.Duration {
-					key = kb.ArrowLeft
-				}
-				_ = chromedp.Run(tabCtx, chromedp.KeyEvent(key))
-				_ = sleepCtx(ctx, 120*time.Millisecond)
-				var nextCur int
-				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-					const s = document.querySelector('[role="slider"]');
-					if (s) {
-						const v = parseInt(s.getAttribute('aria-valuenow') || '', 10);
-						if (!Number.isNaN(v)) return v;
-					}
+		// If Durasi is a Radix [role="slider"], re-read its live value AFTER clicking Bahan/Ratio/360p/x1,
+		// focus it via DOM .focus() (falling back to exact track click if keyboard focus alone didn't move it),
+		// and step cleanly to card.Duration (e.g. 10 dtk = 10 credits)!
+		readLiveSliderDur := func() (bool, int, int, int, float64, float64, float64) {
+			var res struct {
+				Found bool    `json:"found"`
+				Cur   int     `json:"cur"`
+				Min   int     `json:"min"`
+				Max   int     `json:"max"`
+				Left  float64 `json:"left"`
+				Width float64 `json:"width"`
+				Y     float64 `json:"y"`
+			}
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const s = document.querySelector('[role="slider"]');
+				if (!s) return { found: false, cur: -1, min: 0, max: 0, left: 0, width: 0, y: 0 };
+				let cur = parseInt(s.getAttribute('aria-valuenow') || '', 10);
+				if (Number.isNaN(cur)) {
 					const m = (document.body ? document.body.innerText : '').match(/Durasi[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
-					return m ? parseInt(m[1], 10) : -1;
-				})()`, &nextCur))
-				if nextCur <= 0 || nextCur == curDur {
-					break
+					cur = m ? parseInt(m[1], 10) : -1;
 				}
-				curDur = nextCur
+				const mn = parseInt(s.getAttribute('aria-valuemin') || '4', 10);
+				const mx = parseInt(s.getAttribute('aria-valuemax') || '15', 10);
+				const track = (s.parentElement && s.parentElement.getBoundingClientRect().width > 60) ? s.parentElement : s;
+				const tr = track.getBoundingClientRect();
+				return { found: true, cur, min: Number.isNaN(mn) ? 4 : mn, max: Number.isNaN(mx) ? 15 : mx, left: tr.left, width: tr.width, y: tr.top + tr.height / 2 };
+			})()`, &res))
+			return res.Found, res.Cur, res.Min, res.Max, res.Left, res.Width, res.Y
+		}
+		if sliderPresent, curDur, minDur, maxDur, trLeft, trWidth, trY := readLiveSliderDur(); sliderPresent && curDur > 0 && curDur != card.Duration {
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => { const s = document.querySelector('[role="slider"]'); if (s) s.focus(); })()`, nil))
+			_ = sleepCtx(ctx, 150*time.Millisecond)
+			stepSlider := func() {
+				for step := 0; step < 20 && curDur != card.Duration; step++ {
+					key := kb.ArrowRight
+					if curDur > card.Duration {
+						key = kb.ArrowLeft
+					}
+					_ = chromedp.Run(tabCtx, chromedp.KeyEvent(key))
+					_ = sleepCtx(ctx, 110*time.Millisecond)
+					_, nextCur, _, _, _, _, _ := readLiveSliderDur()
+					if nextCur <= 0 || nextCur == curDur {
+						break
+					}
+					curDur = nextCur
+				}
+			}
+			stepSlider()
+			// If DOM .focus() alone didn't receive arrow keys, click the proportional target point on the track, then fine-tune!
+			if curDur != card.Duration && trWidth > 40 && maxDur > minDur {
+				frac := float64(card.Duration-minDur) / float64(maxDur-minDur)
+				if frac < 0.05 {
+					frac = 0.05
+				} else if frac > 0.95 {
+					frac = 0.95
+				}
+				targetX := trLeft + trWidth*frac
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(targetX, trY))
+				_ = sleepCtx(ctx, 180*time.Millisecond)
+				if _, refreshed, _, _, _, _, _ := readLiveSliderDur(); refreshed > 0 {
+					curDur = refreshed
+				}
+				stepSlider()
 			}
 			postTargets.Dur = fmt.Sprintf("%d Dtk", curDur)
 		}
@@ -1113,10 +1251,13 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			postTargets.CreditNotice = readCreditNotice()
 		}
 
-		// Live Pro vs Non-Pro detection for Omni 1.2 Flash 360p (11 cr) workflow:
+		// Live Pro vs Non-Pro detection for Omni 1.2 Flash 360p (10 cr) workflow:
+		// Only demote to Non-Pro ("free") when we have POSITIVE proof that 360p is unavailable
+		// (i.e. 720p pill is visible while 360p is absent, OR CreditNotice still says 30 after clicking 360p).
+		// Never demote if the popover simply failed to mount both resolution buttons!
 		if card.Model == "omniflash-1.2" && strings.EqualFold(renderRes, "360p") {
 			lowCN := strings.ToLower(postTargets.CreditNotice)
-			is360Unavailable := !postTargets.Res.Found || strings.Contains(lowCN, "30")
+			is360Unavailable := (postTargets.Res720.Found && !postTargets.Res.Found) || strings.Contains(lowCN, "30")
 			if is360Unavailable {
 				// Confirmed Non-Pro account: 360p (10 cr) is unavailable -> save PlanTier="free" & switch to Omni 1.2 Flash 720p (30 cr)!
 				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
@@ -1154,14 +1295,70 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				fa.emit("accounts", fa.store.GetAccounts())
 				fa.emit("log", LogEntry{
 					Level:   "info",
-					Message: fmt.Sprintf(`[FLOW] Akun "%s" terverifikasi PRO (360p 10 kredit + upscale 720p 1 kredit = 11 kredit).`, acc.Name),
+					Message: fmt.Sprintf(`[FLOW] Akun "%s" terverifikasi PRO (render 360p 10 kredit + download 720p resolusi ditingkatkan gratis = 10 kredit).`, acc.Name),
 				})
 			}
 		}
 
-		// Close settings popover cleanly
-		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`, nil))
+		// Close settings popover cleanly using real CDP Escape key (Radix popovers ignore synthetic JS KeyboardEvent!)
+		_ = chromedp.Run(tabCtx, chromedp.KeyEvent(kb.Escape))
 		_ = sleepCtx(ctx, 400*time.Millisecond)
+
+		// Verify composer actually switched OUT of Image mode (Nano Banana / Imagen) into Video mode!
+		var postPillText string
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			%s
+			%s
+			const box = findFlowComposerBox() || document;
+			const pill = Array.from(box.querySelectorAll('button, [role="button"]')).find(b => {
+				const t = (b.innerText || '').toLowerCase();
+				return t.includes('nano banana') || t.includes('imagen') || t.includes('omni') || t.includes('veo') || t.includes('crop_');
+			});
+			return pill ? (pill.innerText || '').trim().replace(/\s+/g, ' ') : '';
+		})()`, smartDomHelperJS, pickMainComposerJS), &postPillText))
+		lowPostPill := strings.ToLower(postPillText)
+		if strings.Contains(lowPostPill, "nano banana") || strings.Contains(lowPostPill, "imagen") {
+			fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf(`[FLOW] Composer masih di mode Gambar ("%s") — membuka ulang setelan untuk pindah ke Video...`, postPillText)})
+			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(settingsPill.X, settingsPill.Y))
+			_ = sleepCtx(ctx, 500*time.Millisecond)
+			_ = clickPopoverVideoTab()
+			_ = sleepCtx(ctx, 350*time.Millisecond)
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(locatePopoverTargetsJS, &postTargets))
+			if postTargets.Source.Found && !postTargets.Source.Selected {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Source.X, postTargets.Source.Y))
+				_ = sleepCtx(ctx, 200*time.Millisecond)
+			}
+			if postTargets.Ratio.Found && !postTargets.Ratio.Selected {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Ratio.X, postTargets.Ratio.Y))
+				_ = sleepCtx(ctx, 220*time.Millisecond)
+			}
+			if postTargets.Res.Found && !postTargets.Res.Selected {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Res.X, postTargets.Res.Y))
+				_ = sleepCtx(ctx, 220*time.Millisecond)
+			}
+			if postTargets.Out.Found && !postTargets.Out.Selected {
+				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(postTargets.Out.X, postTargets.Out.Y))
+				_ = sleepCtx(ctx, 180*time.Millisecond)
+			}
+			_ = chromedp.Run(tabCtx, chromedp.KeyEvent(kb.Escape))
+			_ = sleepCtx(ctx, 350*time.Millisecond)
+
+			// Re-verify after retry: NEVER proceed to upload & submit if Flow is STILL stuck on Image mode (Nano Banana / Imagen)!
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				%s
+				const box = findFlowComposerBox() || document;
+				const pill = Array.from(box.querySelectorAll('button, [role="button"]')).find(b => {
+					const t = (b.innerText || '').toLowerCase();
+					return t.includes('nano banana') || t.includes('imagen') || t.includes('omni') || t.includes('veo') || t.includes('crop_');
+				});
+				return pill ? (pill.innerText || '').trim().replace(/\s+/g, ' ') : '';
+			})()`, smartDomHelperJS, pickMainComposerJS), &postPillText))
+			lowPostPill = strings.ToLower(postPillText)
+			if strings.Contains(lowPostPill, "nano banana") || strings.Contains(lowPostPill, "imagen") {
+				return GenerationResult{}, fmt.Errorf(`Composer Flow gagal pindah dari mode Gambar (%s) ke mode Video`, postPillText)
+			}
+		}
 
 		summaryParts := []string{}
 		for _, p := range []string{videoTabClicked, sourceMode, card.AspectRatio, pickedModel, renderRes, postTargets.Dur, "x1"} {
@@ -1217,6 +1414,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		})()`, &agentGear))
 
 		if agentGear.Found {
+			// Record Mode B (Agent panel "Sesi tanpa judul") so QueueManager uses it as fallback after faster/more stable Mode A accounts!
+			if acc.UIMode != "mode_b" {
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) { a.UIMode = "mode_b" })
+				fa.emit("accounts", fa.store.GetAccounts())
+			}
 			onProgress(22, "Mengatur Setelan agen → Default video...")
 			fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] Membuka Setelan agen di panel Sesi tanpa judul..."})
 			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(agentGear.X, agentGear.Y))
@@ -1337,7 +1539,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Default video diset: %s", chosenVideoCfg)})
 				}
 
-				// Click Back ("arrow_back" / "←") until we are back at the "Apa yang ingin Anda buat?" composer
+				// Click Back ("arrow_back" / "←") until we are back at the "Apa yang ingin Anda buat?" / "What do you want to create?" composer
 				for backStep := 0; backStep < 4; backStep++ {
 					_ = sleepCtx(ctx, 350*time.Millisecond)
 					var wentBack bool
@@ -1358,6 +1560,18 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					}
 				}
 				_ = sleepCtx(ctx, 500*time.Millisecond)
+			} else {
+				// If "Default video" row wasn't visible, close Agent settings immediately so we return straight to "What do you want to create?"!
+				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+					const backBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
+						const r = b.getBoundingClientRect();
+						if (r.width <= 0 || r.top > 180 || r.left < window.innerWidth * 0.45) return false;
+						const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
+						return t.includes('arrow_back') || t.includes('kembali') || t.includes('back') || t === '←' || t.includes('close');
+					});
+					if (backBtn) backBtn.click();
+				})()`, nil))
+				_ = sleepCtx(ctx, 400*time.Millisecond)
 			}
 		}
 	}
@@ -1536,8 +1750,34 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] File gambar terpilih, menunggu Flow selesai memuat gambar..."})
 			}
 
+			// Snapshot pre-existing error lines before waiting for upload so old chat errors in a reused project tab
+			// NEVER falsely abort a healthy image upload!
+			const uploadErrScanJS = `
+				const isLowWarnLine = (ll) =>
+					ll.includes('hampir habis') || ll.includes('running low') || ll.includes('almost out of credits') ||
+					ll.includes('akan direset setiap bulan') || ll.includes('reset every month') || ll.includes('tambah poin ai');
+				const isSpecificUploadErr = (ll) =>
+					ll.includes('gagal mengunggah') || ll.includes('upload failed') ||
+					ll.includes('failed to upload') || ll.includes('tidak dapat mengunggah');
+				const isGenericUploadErr = (ll) =>
+					ll.includes('terjadi error') || ll.includes('terjadi kesalahan') ||
+					ll.includes('something went wrong') || ll.includes('kredit tidak cukup') ||
+					ll.includes('not enough credits') || ll.includes('insufficient credits');
+			`
+			var beforeUploadErrCount int
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				const bt = document.body ? document.body.innerText : '';
+				return bt.split(/\r?\n/).map(s => s.trim()).filter(l => {
+					if (!l || l.length >= 160) return false;
+					const ll = l.toLowerCase();
+					if (isLowWarnLine(ll)) return false;
+					return isSpecificUploadErr(ll) || isGenericUploadErr(ll);
+				}).length;
+			})()`, uploadErrScanJS), &beforeUploadErrCount))
+
 			// STRICTLY WAIT until Flow finishes uploading the image 100% (up to 45s) before typing/submitting prompt!
-			// If Flow shows an upload error or stalls for 45s, fail fast so QueueManager immediately switches to another account.
+			// If Flow shows a NEW upload error or stalls for 45s, fail fast so QueueManager immediately switches to another account.
 			onProgress(42, "Menunggu upload gambar ke Flow sampai 100%...")
 			imgReady := false
 			lastUploadPct := ""
@@ -1555,8 +1795,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					UploadPct         string `json:"uploadPct"`
 					Uploading         bool   `json:"uploading"`
 					UploadErr         string `json:"uploadErr"`
+					UploadErrCount    int    `json:"uploadErrCount"`
+					SpecificUploadErr bool   `json:"specificUploadErr"`
 				}
 				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+					%s
 					%s
 					%s
 					const beforeSet = new Set(%s);
@@ -1614,34 +1857,44 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					// Still uploading if active <100 percent badge, spinner, OR attachment chip exists without loaded sharp <img> yet
 					const uploading = hasActivePct || hasSpinner || (composerHasChip && !composerImgLoaded && !hasNewLoadedImg);
 					let uploadErr = '';
+					let uploadErrCount = 0;
+					let specificUploadErr = false;
 					for (const l of bodyText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+						if (l.length >= 160) continue;
 						const ll = l.toLowerCase();
-						if (l.length < 160 && (
-							ll.includes('gagal mengunggah') || ll.includes('upload failed') ||
-							ll.includes('failed to upload') || ll.includes('tidak dapat mengunggah') ||
-							ll.includes('terjadi error') || ll.includes('terjadi kesalahan') ||
-							ll.includes('something went wrong') || ll.includes('kredit tidak cukup') ||
-							ll.includes('not enough credits') || ll.includes('insufficient credits')
-						)) {
+						if (isLowWarnLine(ll)) continue;
+						if (isSpecificUploadErr(ll)) {
+							uploadErrCount++;
+							specificUploadErr = true;
 							uploadErr = l;
-							break;
+						} else if (isGenericUploadErr(ll)) {
+							uploadErrCount++;
+							if (!specificUploadErr) uploadErr = l;
 						}
 					}
-					return { composerImgLoaded, hasNewLoadedImg, composerHasChip, uploadPct, uploading, uploadErr };
-				})()`, smartDomHelperJS, pickMainComposerJS, string(beforeImgSrcsJSON), sel.PromptInput), &imgState))
+					return { composerImgLoaded, hasNewLoadedImg, composerHasChip, uploadPct, uploading, uploadErr, uploadErrCount, specificUploadErr };
+				})()`, uploadErrScanJS, smartDomHelperJS, pickMainComposerJS, string(beforeImgSrcsJSON), sel.PromptInput), &imgState))
 
-				if imgState.UploadErr != "" {
-					lowUpErr := strings.ToLower(imgState.UploadErr)
-					if strings.Contains(lowUpErr, "kredit tidak cukup") || strings.Contains(lowUpErr, "not enough credits") || strings.Contains(lowUpErr, "insufficient credits") {
-						_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
-							a.Credits = 0
-							a.CreditsSynced = true
-						})
-						fa.emit("accounts", fa.store.GetAccounts())
-						fa.bm.CloseChromeOnly(acc.ID)
-						return GenerationResult{}, fmt.Errorf("%w: %s", ErrInsufficientCredits, imgState.UploadErr)
+				if imgState.UploadErr != "" && (imgState.SpecificUploadErr || imgState.UploadErrCount > beforeUploadErrCount) && !(imgState.ComposerImgLoaded || imgState.HasNewLoadedImg) {
+					if isCreditErrorText(imgState.UploadErr) {
+						if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive && liveCr >= effectiveCreditsCost {
+							fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Pesan kredit saat upload (%q) diabaikan karena kredit live "%s" masih %d cr.`, imgState.UploadErr, acc.Name, liveCr)})
+						} else {
+							_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+								if okLive {
+									a.Credits = liveCr
+								} else {
+									a.Credits = 0
+								}
+								a.CreditsSynced = true
+							})
+							fa.emit("accounts", fa.store.GetAccounts())
+							fa.bm.CloseChromeOnly(acc.ID)
+							return GenerationResult{}, fmt.Errorf("%w: %s", ErrInsufficientCredits, imgState.UploadErr)
+						}
+					} else {
+						return GenerationResult{}, fmt.Errorf("Gagal upload gambar ke Google Flow: %s", imgState.UploadErr)
 					}
-					return GenerationResult{}, fmt.Errorf("Gagal upload gambar ke Google Flow: %s", imgState.UploadErr)
 				}
 
 				if imgState.UploadPct != "" && imgState.UploadPct != lastUploadPct {
@@ -1682,6 +1935,23 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 	if cleanPrompt == "" {
 		return GenerationResult{}, fmt.Errorf(`%w: isi dulu di kotak prompt kartu atau sub-tab "Prompt & Default Flow"`, ErrEmptyPrompt)
+	}
+	// Mode B (Agent panel "Sesi tanpa judul") has NO 360p toggle in "Default video" settings, so it defaults to 720p (30 credits)
+	// unless we explicitly instruct the Agent to render at 360p (10 credits)!
+	if !settingsPill.Found && strings.EqualFold(renderRes, "360p") && !strings.Contains(strings.ToLower(cleanPrompt), "360p") {
+		mName := "Omni 1.2 Flash"
+		if len(preset.FlowTextMatch) > 0 {
+			mName = preset.FlowTextMatch[0]
+		}
+		durVal := card.Duration
+		if durVal <= 0 {
+			durVal = preset.DefaultDuration
+		}
+		ratioVal := card.AspectRatio
+		if ratioVal == "" {
+			ratioVal = "9:16"
+		}
+		cleanPrompt = fmt.Sprintf("%s [Render settings: %s, 360p resolution (10 credits), %ds, %s, 1 output. Do NOT use 720p (30 credits).]", cleanPrompt, mName, durVal, ratioVal)
 	}
 	promptCheckPrefix := cleanPrompt
 	if len(promptCheckPrefix) > 20 {
@@ -1858,7 +2128,8 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		};
 	`
 
-	// Snapshot error count & thumb_up count STRICTLY BEFORE clicking Generate so instant errors (<1s) are ALWAYS caught on poll #1!
+	// Snapshot error count, thumb_up count, AND page tail STRICTLY BEFORE clicking Generate so instant errors (<1s)
+	// are caught immediately WITHOUT ever misreading old chat messages from a reused project tab!
 	var existingErrCount int
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
 		%s
@@ -1867,6 +2138,12 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	})()`, flowErrorMatchJS), &existingErrCount))
 	var existingThumbCount int
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`((document.body ? document.body.innerText : '').match(/\bthumb_up\b/gi) || []).length`, &existingThumbCount))
+	var preSubmitTail string
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+		const bt = document.body ? document.body.innerText : '';
+		const tail = bt.slice(Math.max(0, bt.length - 420));
+		return tail.replace(/\s+/g, ' ').trim().slice(-200);
+	})()`, &preSubmitTail))
 
 	// Prepare isolated CDP download staging folder so clicking Flow's "Download -> 720p" saves cleanly
 	stageDir := filepath.Join(fa.store.DataDir, "cdp_dl", fmt.Sprintf("card_%d", card.Slot))
@@ -2001,14 +2278,21 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			return true;
 		});
 
-		// Detect when Flow replaces arrow_forward with "info" icon (not enough credits!)
-		const scopeText = (box ? box.innerText : (document.body ? document.body.innerText : '')).toLowerCase();
-		const hasInfoBtn = cBtns.some(b => (b.innerText || '').trim().toLowerCase() === 'info');
-		if (hasInfoBtn && !scopeText.includes('arrow_forward')) {
-			return { found: false, disabled: true, insufficientCr: true, label: 'info', x: 0, y: 0 };
-		}
-
 		const enabledBtns = cBtns.filter(b => !isDisabled(b));
+
+		// Detect explicit out-of-credits ONLY inside THIS composer box (never from a bare "(i)" info icon on a warning banner or tooltip!).
+		if (box && enabledBtns.length === 0) {
+			const boxText = (box.innerText || '').toLowerCase();
+			const isLowWarn = boxText.includes('hampir habis') || boxText.includes('running low');
+			const hasExplicitCreditErr = !isLowWarn && (
+				boxText.includes('kredit tidak cukup') || boxText.includes('not enough credits') ||
+				boxText.includes('insufficient credits') || boxText.includes('kredit anda habis') ||
+				boxText.includes('out of credits') || boxText.includes('spark_off')
+			);
+			if (hasExplicitCreditErr) {
+				return { found: false, disabled: true, insufficientCr: true, label: 'credit_block', x: 0, y: 0 };
+			}
+		}
 		const matchBtn = enabledBtns.find(b => {
 			const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
 			return t.includes('generate') || t.includes('kirim') || t.includes('send') || t === 'buat' || t === 'create';
@@ -2047,6 +2331,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		return still
 	}
 
+	// Dismiss low-credit warning banner again just in case it appeared after upload
+	fa.dismissLowCreditWarningBanner(ctx, tabCtx)
+
 	var genBtn struct {
 		Found          bool    `json:"found"`
 		Disabled       bool    `json:"disabled"`
@@ -2058,14 +2345,23 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(findGenerateBtnJS, smartDomHelperJS, pickMainComposerJS, sel.PromptInput), &genBtn))
 
 	if genBtn.InsufficientCr {
-		// Credits on this Flow account are below the cost of 1 video — close its background browser & trigger auto-rotate!
-		_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
-			a.Credits = 0
-			a.CreditsSynced = true
-		})
-		fa.emit("accounts", fa.store.GetAccounts())
-		fa.bm.CloseChromeOnly(acc.ID)
-		return GenerationResult{}, fmt.Errorf(`%w: akun "%s" kurang dari %d kredit`, ErrInsufficientCredits, acc.Name, card.CreditsCost)
+		// Verify live credits BEFORE ever zeroing credits or switching — prevents false positives on healthy accounts!
+		if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive && liveCr >= effectiveCreditsCost {
+			fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Abaikan deteksi kredit composer (%s) karena saldo live "%s" masih %d cr — lanjut submit...`, genBtn.Label, acc.Name, liveCr)})
+			genBtn.InsufficientCr = false
+		} else {
+			_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+				if okLive {
+					a.Credits = liveCr
+				} else {
+					a.Credits = 0
+				}
+				a.CreditsSynced = true
+			})
+			fa.emit("accounts", fa.store.GetAccounts())
+			fa.bm.CloseChromeOnly(acc.ID)
+			return GenerationResult{}, fmt.Errorf(`%w: akun "%s" kurang dari %d kredit`, ErrInsufficientCredits, acc.Name, effectiveCreditsCost)
+		}
 	}
 
 	if genBtn.Found {
@@ -2127,17 +2423,27 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		var hasCreditBlock bool
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
 			const txt = (document.body ? document.body.innerText : '').toLowerCase();
-			return txt.includes('kredit tidak cukup') || txt.includes('not enough credits') ||
-				(txt.includes('spark_off') && txt.includes('info') && !txt.includes('arrow_forward'));
+			const cleaned = txt.replace(/kredit google flow anda hampir habis[\s\S]{0,200}/g, '').replace(/credits are running low[\s\S]{0,200}/g, '');
+			return cleaned.includes('kredit tidak cukup') || cleaned.includes('not enough credits') ||
+				cleaned.includes('insufficient credits') || cleaned.includes('kredit anda habis') ||
+				cleaned.includes('out of credits');
 		})()`, &hasCreditBlock))
 		if hasCreditBlock {
-			_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
-				a.Credits = 0
-				a.CreditsSynced = true
-			})
-			fa.emit("accounts", fa.store.GetAccounts())
-			fa.bm.CloseChromeOnly(acc.ID)
-			return GenerationResult{}, fmt.Errorf(`%w: akun "%s" tidak bisa submit prompt (kredit habis)`, ErrInsufficientCredits, acc.Name)
+			if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive && liveCr >= effectiveCreditsCost {
+				fa.emit("log", LogEntry{Level: "warn", Message: fmt.Sprintf(`[FLOW] Prompt belum terkirim di "%s", tetapi saldo live masih %d cr (bukan habis kredit).`, acc.Name, liveCr)})
+			} else {
+				_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) {
+					if okLive {
+						a.Credits = liveCr
+					} else {
+						a.Credits = 0
+					}
+					a.CreditsSynced = true
+				})
+				fa.emit("accounts", fa.store.GetAccounts())
+				fa.bm.CloseChromeOnly(acc.ID)
+				return GenerationResult{}, fmt.Errorf(`%w: akun "%s" tidak bisa submit prompt (kredit habis)`, ErrInsufficientCredits, acc.Name)
+			}
 		}
 		var dbgShot []byte
 		if errCap := chromedp.Run(tabCtx, chromedp.CaptureScreenshot(&dbgShot)); errCap == nil && len(dbgShot) > 0 {
@@ -2225,11 +2531,18 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	autoReplyCount := 0
 	lastAutoReplyAt := time.Time{}
 	stableDoneTicks := 0
+	bareRetryErrTicks := 0
+	inPageRetryDone := false
 	sawRenderPct := false
 	sawRenderActive := false
+	lastActiveAt := time.Now()
 	lastSeenPct := ""
 	lastPctChangeAt := time.Now()
-	const noProgressStallLimit = 90 * time.Second
+	noProgressStallLimit := 75 * time.Second
+	if settingsPill.Found {
+		// Mode A (bottom composer) starts generating a visible card within ~5-12s; 45s with zero activity is a real stall!
+		noProgressStallLimit = 45 * time.Second
+	}
 	const frozenPctStallLimit = 135 * time.Second
 
 	for time.Since(start) < maxWait {
@@ -2238,47 +2551,64 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 		elapsed := time.Since(start)
 
-		// --- Auto-Handle SS 2: Model Choice Radio inside "Sesi tanpa judul" (e.g. "Use Omni 1.1 Flash (10s, 15 credits)") ---
+		// --- Auto-Handle SS 2 (MODE B ONLY): Model / Resolution Choice Radio inside right-hand "Sesi tanpa judul" Agent panel
+		// NEVER run in Mode A and NEVER click video cards ("play_circle 360p") or back buttons ("arrow_back")! ---
 		var modelChoice struct {
 			Found bool    `json:"found"`
 			Text  string  `json:"text"`
 			X     float64 `json:"x"`
 			Y     float64 `json:"y"`
 		}
-		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-			const cands = %s.map(s => s.toLowerCase());
-			const radios = Array.from(document.querySelectorAll('[role="radio"], input[type="radio"], label, button, [role="button"], li, div')).filter(el => {
-				if (el.dataset && el.dataset.flowModelPicked === '1') return false;
-				if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-checked') === 'true') return false;
-				const r = el.getBoundingClientRect();
-				if (r.width < 60 || r.height < 18 || r.height > 76) return false;
-				const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
-				if (!t || t.length > 90 || t.includes('radio_button_checked')) return false;
-				if (el.children.length > 5) return false;
-				return (t.includes('use ') || t.includes('keep ') || t.includes('pakai ') || t.includes('gunakan ') || t.includes('credits') || t.includes('kredit')) &&
-					(t.includes('omni') || t.includes('veo'));
-			});
-			// Sort tightest (smallest area) first so we click the exact option row, never a giant container
-			radios.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
-			for (const c of cands) {
-				for (const el of radios) {
-					const t = (el.innerText || '').trim();
-					if (t.toLowerCase().includes(c)) {
-						el.dataset.flowModelPicked = '1';
-						el.scrollIntoView({ block: 'center', inline: 'nearest' });
-						const r = el.getBoundingClientRect();
-						return { found: true, text: t.replace(/\s+/g, ' ').slice(0, 60), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+		if !settingsPill.Found {
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				const cands = %s.map(s => s.toLowerCase());
+				const want360 = %v;
+				const radios = Array.from(document.querySelectorAll('[role="radio"], input[type="radio"], label, button, [role="button"], li, div')).filter(el => {
+					if (el.dataset && el.dataset.flowModelPicked === '1') return false;
+					if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-checked') === 'true') return false;
+					const r = el.getBoundingClientRect();
+					// Strictly inside the RIGHT-HAND Mode B Agent panel!
+					if (r.left < window.innerWidth * 0.45 || r.width < 60 || r.height < 18 || r.height > 76) return false;
+					const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+					if (!t || t.length > 110 || t.includes('radio_button_checked') || t.includes('play_circle') || t.includes('arrow_back') || t.includes('more_vert') || t.includes('favorite')) return false;
+					if (el.children.length > 5) return false;
+					if (want360 && (t.includes('360p') || t.includes('10 credits') || t.includes('10 kredit')) && (t.includes('credit') || t.includes('kredit') || t.includes('generate') || t.includes('use ') || t.includes('buat') || t.includes('pakai'))) return true;
+					return (t.includes('use ') || t.includes('keep ') || t.includes('pakai ') || t.includes('gunakan ') || t.includes('credits') || t.includes('kredit')) &&
+						(t.includes('omni') || t.includes('veo'));
+				});
+				// Sort tightest (smallest area) first so we click the exact option row, never a giant container
+				radios.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+				const pickEl = (el) => {
+					el.dataset.flowModelPicked = '1';
+					el.scrollIntoView({ block: 'center', inline: 'nearest' });
+					const r = el.getBoundingClientRect();
+					return { found: true, text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+				};
+				// Priority 1: explicitly pick 360p (10 credits) option whenever Flow offers options!
+				if (want360) {
+					const hit360 = radios.find(el => {
+						const t = (el.innerText || '').toLowerCase();
+						return (t.includes('360p') || t.includes('10 credits') || t.includes('10 kredit')) && !t.includes('30 credits') && !t.includes('30 kredit');
+					});
+					if (hit360) return pickEl(hit360);
+				}
+				for (const c of cands) {
+					for (const el of radios) {
+						const t = (el.innerText || '').trim();
+						if (t.toLowerCase().includes(c)) {
+							return pickEl(el);
+						}
 					}
 				}
-			}
-			return { found: false, text: '', x: 0, y: 0 };
-		})()`, string(modelJSON)), &modelChoice))
+				return { found: false, text: '', x: 0, y: 0 };
+			})()`, string(modelJSON), strings.EqualFold(renderRes, "360p")), &modelChoice))
+		}
 
 		if modelChoice.Found && modelChoice.Text != lastClickedModelChoice {
 			lastClickedModelChoice = modelChoice.Text
 			fa.emit("log", LogEntry{
 				Level:   "info",
-				Message: fmt.Sprintf(`[FLOW] Memilih mode otomatis: "%s"`, modelChoice.Text),
+				Message: fmt.Sprintf(`[FLOW] Memilih opsi hemat otomatis: "%s"`, modelChoice.Text),
 			})
 			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(modelChoice.X, modelChoice.Y))
 			_ = sleepCtx(ctx, 900*time.Millisecond)
@@ -2289,6 +2619,18 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				if (el && document.body.contains(el)) el.click();
 			})()`, nil))
 			_ = sleepCtx(ctx, 1000*time.Millisecond)
+			// Snapshot updated tail/err count so an earlier "requires 30 credits... choose one of the options below" doesn't falsely abort!
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+				%s
+				const bodyText = document.body ? document.body.innerText : '';
+				return bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine).length;
+			})()`, flowErrorMatchJS), &existingErrCount))
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const bt = document.body ? document.body.innerText : '';
+				const tail = bt.slice(Math.max(0, bt.length - 420));
+				return tail.replace(/\s+/g, ' ').trim().slice(-200);
+			})()`, &preSubmitTail))
+			continue
 		}
 
 		// --- Auto-Handle SS 3: Credit Approval ("check Selalu setujui di project" / "check Setujui") ---
@@ -2408,7 +2750,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				lowTail.includes('creating your video') || lowTail.includes('making your video') ||
 				lowTail.includes('membuat video') || lowTail.includes('sedang diproses') ||
 				lowTail.includes('working on') || lowTail.includes('generating a ') ||
-				lowTail.includes('generating the ');
+				lowTail.includes('generating the ') ||
+				lowTail.includes('lacak status di sini') || lowTail.includes('track status') ||
+				lowTail.includes('memerlukan beberapa menit') || lowTail.includes('take a few minutes');
 
 			// Detect active loading/rendering spinners, progress bars, shimmer/skeleton tiles, or "Membuat/Generating" text in the LEFT workspace!
 			let hasLoadingIndicator = false;
@@ -2517,13 +2861,34 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				return t.includes('download') || t.includes('unduh');
 			}).length;
 			const errLines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(isFlowErrorLine);
-			const errorBanner = errLines.length > 0 ? errLines[errLines.length - 1] : '';
+			const descErrLines = errLines.filter(l => {
+				const ll = l.toLowerCase();
+				return ll !== 'coba lagi' && ll !== 'try again';
+			});
+			const errorBanner = descErrLines.length > 0
+				? descErrLines[descErrLines.length - 1]
+				: (errLines.length > 0 ? errLines[errLines.length - 1] : '');
 			const agentTail = tailText.replace(/\s+/g, ' ').trim().slice(-200);
 			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, hasLoadingIndicator, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length };
 		})()`, flowErrorMatchJS), &pollState))
 
-		// ALWAYS check credit errors & Flow error banners BEFORE autoReply so we NEVER reply to an out-of-credits or errored account!
-		if isCreditErrorText(pollState.AgentTail) || (pollState.ErrorBanner != "" && isCreditErrorText(pollState.ErrorBanner)) {
+		// ALWAYS check NEW credit errors & Flow error banners BEFORE autoReply so we NEVER reply to an out-of-credits or errored account,
+		// while strictly comparing against preSubmitTail & existingErrCount so stale text in a reused project tab NEVER causes a false switch!
+		tailChanged := pollState.AgentTail != "" && pollState.AgentTail != preSubmitTail
+		hasNewErrLine := pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount
+		hasNewAgentReply := tailChanged || pollState.ThumbUpCount > existingThumbCount
+		creditErrDetected := (hasNewErrLine && isCreditErrorText(pollState.ErrorBanner)) ||
+			(hasNewAgentReply && isCreditErrorText(pollState.AgentTail))
+		// If Mode B says "requires 30 credits ... or choose one of the options below:" while we want 360p (10 credits),
+		// do NOT kill the account yet on the first try — let autoReply instruct Flow to generate at 360p (10 credits)!
+		combinedCreditMsg := strings.ToLower(pollState.ErrorBanner + " " + pollState.AgentTail)
+		offeredCheaperOptions := strings.EqualFold(renderRes, "360p") &&
+			(strings.Contains(combinedCreditMsg, "choose one of the options") || strings.Contains(combinedCreditMsg, "pilih salah satu opsi") || strings.Contains(combinedCreditMsg, "requires 30 credits"))
+		if creditErrDetected && offeredCheaperOptions && autoReplyCount == 0 {
+			creditErrDetected = false
+			pollState.AgentAskingConfirm = true
+		}
+		if creditErrDetected && pollState.GeneratingCards == 0 && pollState.PlayCards <= existingPlayCards {
 			errMsg := pollState.ErrorBanner
 			if errMsg == "" {
 				errMsg = "You can upgrade or get more credits to continue."
@@ -2547,23 +2912,70 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 
 		tailLowForErr := strings.ToLower(pollState.AgentTail)
-		tailHasFlowErr := strings.Contains(tailLowForErr, "terjadi error") ||
+		tailHasFlowErr := hasNewAgentReply && (strings.Contains(tailLowForErr, "terjadi error") ||
 			strings.Contains(tailLowForErr, "terjadi kesalahan") ||
 			strings.Contains(tailLowForErr, "something went wrong") ||
 			strings.Contains(tailLowForErr, "failed to generate") ||
-			strings.Contains(tailLowForErr, "gagal membuat")
-		if (pollState.ErrorBanner != "" && pollState.ErrorCount > existingErrCount) ||
-			(tailHasFlowErr && pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator && pollState.PlayCards <= existingPlayCards) {
-			errText := pollState.ErrorBanner
-			if errText == "" {
-				errText = "Terjadi error. Coba lagi."
+			strings.Contains(tailLowForErr, "gagal membuat"))
+		isRenderIdle := pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator && pollState.PlayCards <= existingPlayCards
+		if isRenderIdle && (hasNewErrLine || tailHasFlowErr) {
+			errLow := strings.ToLower(strings.TrimSpace(pollState.ErrorBanner))
+			isBareRetryOnly := !tailHasFlowErr && (errLow == "coba lagi" || errLow == "try again")
+			if isBareRetryOnly {
+				bareRetryErrTicks++
+			} else {
+				bareRetryErrTicks = 2
 			}
-			clearPendingProject()
-			fa.emit("log", LogEntry{
-				Level:   "warn",
-				Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds): %q — langsung batalkan agar pindah akun...", int(elapsed.Seconds()), errText),
-			})
-			return GenerationResult{}, fmt.Errorf("Google Flow error: %s", errText)
+			if bareRetryErrTicks >= 2 {
+				errText := pollState.ErrorBanner
+				if errText == "" {
+					errText = "Terjadi error. Coba lagi."
+				}
+				// Before switching away from a healthy account on a generic "Terjadi error. Coba lagi." hiccup,
+				// click Flow's own "Coba lagi" / "Try again" button ONCE on the same account (unless it's a hard policy violation)!
+				lowErrTxt := strings.ToLower(errText)
+				isPolicyBlock := strings.Contains(lowErrTxt, "melanggar kebijakan") || strings.Contains(lowErrTxt, "violates") || strings.Contains(lowErrTxt, "policy")
+				if !inPageRetryDone && !isPolicyBlock {
+					var retryBtn struct {
+						Found bool    `json:"found"`
+						X     float64 `json:"x"`
+						Y     float64 `json:"y"`
+					}
+					_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+						const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+							const r = b.getBoundingClientRect();
+							if (r.width < 24 || r.height < 16 || b.disabled) return false;
+							const t = (b.innerText || '').trim().toLowerCase();
+							return t === 'coba lagi' || t === 'try again' || t === 'retry';
+						});
+						if (btns.length === 0) return { found: false, x: 0, y: 0 };
+						const pick = btns[btns.length - 1];
+						const r = pick.getBoundingClientRect();
+						return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+					})()`, &retryBtn))
+					if retryBtn.Found {
+						inPageRetryDone = true
+						bareRetryErrTicks = 0
+						existingErrCount = pollState.ErrorCount
+						preSubmitTail = pollState.AgentTail
+						fa.emit("log", LogEntry{
+							Level:   "info",
+							Message: fmt.Sprintf("[FLOW] Flow tampilkan %q — coba klik tombol \"Coba lagi\" 1x di akun yang sama dulu...", errText),
+						})
+						_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(retryBtn.X, retryBtn.Y))
+						_ = sleepCtx(ctx, 2500*time.Millisecond)
+						continue
+					}
+				}
+				clearPendingProject()
+				fa.emit("log", LogEntry{
+					Level:   "warn",
+					Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds, err=%d>%d): %q — batalkan & pindah akun...", int(elapsed.Seconds()), pollState.ErrorCount, existingErrCount, errText),
+				})
+				return GenerationResult{}, fmt.Errorf("Google Flow error: %s", errText)
+			}
+		} else {
+			bareRetryErrTicks = 0
 		}
 
 		// If Mode B Flow Agent stopped to ask a clarifying question (e.g. "Would you like to generate it at 720p instead?" or placeholder location question)
@@ -2599,8 +3011,12 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			if activeDur <= 0 {
 				activeDur = pFlow.DefaultDuration
 			}
-			// Accept Flow's suggested defaults & tell it to pick natural creative choices for any placeholders so it renders IMMEDIATELY!
-			followUp := fmt.Sprintf("Yes, please proceed immediately using %s (%ds, %s, 1 output) based on the uploaded product image. Use natural creative choices for any unspecified details or placeholders and generate the video right now without asking further questions.", modelShort, activeDur, activeRatio)
+			// Accept Flow's suggested defaults & explicitly enforce 360p (10 credits) when using Hemat preset so Mode B never spends 30 cr!
+			resDirective := ""
+			if strings.EqualFold(renderRes, "360p") {
+				resDirective = " at 360p resolution (10 credits, NOT 720p)"
+			}
+			followUp := fmt.Sprintf("Yes, please proceed immediately using %s%s (%ds, %s, 1 output) based on the uploaded product image. Use natural creative choices for any unspecified details or placeholders and generate the video right now without asking further questions.", modelShort, resDirective, activeDur, activeRatio)
 			var fPos struct {
 				Found bool    `json:"found"`
 				X     float64 `json:"x"`
@@ -2651,6 +3067,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		if pollState.FlowPct != "" || pollState.GeneratingCards > 0 {
 			sawRenderPct = true
 			sawRenderActive = true
+			lastActiveAt = time.Now()
 			if pollState.FlowPct != "" && pollState.FlowPct != lastSeenPct {
 				lastSeenPct = pollState.FlowPct
 				lastPctChangeAt = time.Now()
@@ -2658,12 +3075,28 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 		if pollState.AgentStartedRender || pollState.HasLoadingIndicator || pollState.AgentStillRunning {
 			sawRenderActive = true
+			lastActiveAt = time.Now()
+		}
+
+		// Fast fail if Mode A composer remained in Image mode ("Nano Banana" / "Imagen") with zero video activity!
+		// Do NOT gate on !sawRenderActive because Nano Banana's brief image-generation spinner can flip sawRenderActive=true!
+		if elapsed >= 15*time.Second &&
+			pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator && pollState.PlayCards <= existingPlayCards && foundVideoSrc == "" &&
+			(strings.Contains(strings.ToLower(pollState.AgentTail), "nano banana") || strings.Contains(strings.ToLower(pollState.AgentTail), "imagen")) {
+			clearPendingProject()
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[FLOW] Composer masih di mode Gambar (Nano Banana) setelah %ds (tidak merender video) — batalkan & pindah akun...", int(elapsed.Seconds())),
+			})
+			return GenerationResult{}, fmt.Errorf("Composer Flow masih di mode Gambar (Nano Banana), gagal beralih ke Video")
 		}
 
 		// Reset stall clock if autoReply just sent a confirmation so Flow gets fresh time to start rendering!
+		idleTooLong := (!sawRenderActive && elapsed >= noProgressStallLimit) ||
+			(sawRenderActive && !sawRenderPct && time.Since(lastActiveAt) >= noProgressStallLimit)
 		if !lastAutoReplyAt.IsZero() && time.Since(lastAutoReplyAt) < 35*time.Second {
 			// Give Flow up to 35s after our confirmation reply before declaring no-progress stall
-		} else if !sawRenderActive && elapsed >= noProgressStallLimit &&
+		} else if idleTooLong &&
 			pollState.GeneratingCards == 0 &&
 			pollState.FlowPct == "" &&
 			!pollState.HasLoadingIndicator &&
@@ -2773,7 +3206,7 @@ func (fa *FlowAutomation) downloadFlowVideo(
 	usedFallbackNative720 bool,
 	onProgress ProgressFunc,
 ) (GenerationResult, error) {
-	// Step 8: Scrape & Download via Flow's context menu (SS 2: Right-click / ⋮ on newest video -> Download -> 720p Resolusi ditingkatkan · 1 kredit, or Ukuran asli)
+	// Step 8: Scrape & Download via Flow's context menu (Right-click / ⋮ on newest video -> Download -> 720p Resolusi ditingkatkan (gratis / 0 cr), or Ukuran asli)
 	quality := card.Resolution
 	if quality == "" {
 		quality = settings.DefaultResolution
@@ -2785,7 +3218,7 @@ func (fa *FlowAutomation) downloadFlowVideo(
 
 	dlProgressLabel := fmt.Sprintf("Mengunduh video (%s)...", quality)
 	if wantUpscale {
-		dlProgressLabel = fmt.Sprintf("Upscale & download (%s Resolusi ditingkatkan +1 kredit)...", quality)
+		dlProgressLabel = fmt.Sprintf("Upscale & download (%s Resolusi ditingkatkan)...", quality)
 	}
 	onProgress(95, dlProgressLabel)
 	_ = os.MkdirAll(settings.DownloadDir, 0o755)
@@ -2931,7 +3364,7 @@ func (fa *FlowAutomation) downloadFlowVideo(
 					t !== 'download' && t !== 'unduh' && !isComposerPill(t);
 				const isUpscaleText = (t) =>
 					t.includes('resolusi ditingkatkan') || t.includes('upscaled') || t.includes('enhanced') ||
-					t.includes('1 kredit') || t.includes('1 credit') || t.includes('kredit') || t.includes('credit');
+					t.includes('1 kredit') || t.includes('1 credit');
 				const isOrigText = (t) => t.includes('ukuran asli') || t.includes('original size');
 
 				// Search ONLY inside popup menu/overlay items (and strictly above the bottom composer bar!)
@@ -2952,7 +3385,7 @@ func (fa *FlowAutomation) downloadFlowVideo(
 				};
 
 				if (wantUpscale) {
-					// Priority 1 (SS 2): targetQ (720p) + "Resolusi ditingkatkan · 1 kredit" / "Upscaled"
+					// Priority 1: targetQ (720p) + "Resolusi ditingkatkan" / "Upscaled" / "Enhanced" (0 extra credits)
 					for (const el of items) {
 						const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
 						if (!isValidQualItem(t)) continue;
@@ -3024,13 +3457,12 @@ func (fa *FlowAutomation) downloadFlowVideo(
 				isUpscaleClick := wantUpscale ||
 					strings.Contains(lowQualLabel, "ditingkatkan") ||
 					strings.Contains(lowQualLabel, "upscal") ||
-					strings.Contains(lowQualLabel, "kredit") ||
-					strings.Contains(lowQualLabel, "credit")
+					strings.Contains(lowQualLabel, "enhanc")
 
 				dlTimeout := 25 * time.Second
 				if isUpscaleClick {
 					dlTimeout = 120 * time.Second
-					onProgress(96, fmt.Sprintf("Upscale ke %s (+1 kredit) & mengunduh...", quality))
+					onProgress(96, fmt.Sprintf("Upscale ke %s (Resolusi ditingkatkan) & mengunduh...", quality))
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik kualitas download upscale: "%s" (menunggu Flow upscale & unduh hingga 120 detik...)`, qualPos.Label)})
 				} else {
 					fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik kualitas download: "%s"`, qualPos.Label)})
@@ -3489,13 +3921,10 @@ func (fa *FlowAutomation) tryResumeExistingProject(
 		wantUpscale = false
 		usedFallback720 = true
 	}
-	// Render credits were ALREADY paid on the previous run; only download upscale (+1 cr) may be spent now.
+	// Render credits were ALREADY paid on the previous run; 720p upscale download now costs 0 extra credits (preset.DownloadCredits = 0).
 	extraCredits := 0
 	if wantUpscale {
 		extraCredits = preset.DownloadCredits
-		if extraCredits <= 0 {
-			extraCredits = 1
-		}
 	}
 
 	res, err := fa.downloadFlowVideo(ctx, tabCtx, card, settings, stageDir, map[string]bool{}, &netVidMu, &netVideoURL, foundVideoSrc, wantUpscale, extraCredits, usedFallback720, onProgress)
@@ -3511,7 +3940,7 @@ func (fa *FlowAutomation) dismissLowCreditWarningBanner(ctx context.Context, tab
 		Y     float64 `json:"y"`
 	}
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-		const needles = ['hampir habis', 'running low', 'almost out of credits', 'tambah poin ai', 'akan direset setiap bulan', 'reset every month'];
+		const needles = ['hampir habis', 'running low', 'almost out of credits', 'tambah poin ai', 'add ai credits', 'akan direset setiap bulan', 'reset every month', 'reset monthly'];
 		const containers = Array.from(document.querySelectorAll('div, section, aside, [role="alert"], [role="status"]')).filter(el => {
 			const r = el.getBoundingClientRect();
 			if (r.width < 180 || r.height < 40 || r.height > 320 || r.top < 30 || r.top > 380) return false;
@@ -3538,7 +3967,6 @@ func (fa *FlowAutomation) dismissLowCreditWarningBanner(ctx context.Context, tab
 		}
 		if (!target) return { found: false, x: 0, y: 0 };
 		const r = target.getBoundingClientRect();
-		target.click();
 		return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
 	})()`, &closeBtn))
 	if closeBtn.Found {

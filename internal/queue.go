@@ -115,12 +115,12 @@ func (qm *QueueManager) broadcast() {
 }
 
 // effectiveCostForAccount returns the actual credits needed on account `a`.
-// For Omni 1.2 Flash Hemat (360p->720p = 11 cr), Non-Pro ("free") accounts cannot use 360p+upscale
+// For Omni 1.2 Flash Hemat (360p->720p = 10 cr), Non-Pro ("free") accounts cannot use 360p+upscale
 // and automatically fall back to Omni 1.2 Flash Native 720p (30 cr).
 func effectiveCostForAccount(card Card, a Account) int {
 	base := card.CreditsCost
 	if base <= 0 {
-		base = 11
+		base = 10
 	}
 	if card.Model == "omniflash-1.2" && card.DownloadUpscale && a.PlanTier == "free" {
 		return 30
@@ -131,11 +131,22 @@ func effectiveCostForAccount(card Card, a Account) int {
 func tierPriority(a Account) int {
 	switch a.PlanTier {
 	case "pro":
-		return 0 // Highest priority: uses 11 credits (360p -> 720p upscale)
+		return 0 // Highest priority: uses 10 credits (360p -> 720p upscale, 0 extra cr)
 	case "":
 		return 1 // Unknown yet: let Flow popover verify Pro vs Non-Pro
 	default:
 		return 2 // Non-Pro ("free"): falls back to 30 credits Native 720p
+	}
+}
+
+func uiModePriority(a Account) int {
+	switch a.UIMode {
+	case "mode_a":
+		return 0 // Highest priority: direct bottom composer (fast & stable)
+	case "":
+		return 1 // Unknown yet: let Flow discover Mode A vs Mode B
+	default:
+		return 2 // Mode B ("mode_b"): Agent panel, used as fallback when Mode A accounts are busy/low
 	}
 }
 
@@ -147,7 +158,7 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 	accounts := qm.store.GetAccounts()
 	cost := card.CreditsCost
 	if cost <= 0 {
-		cost = 11
+		cost = 10
 	}
 
 	if settings.Mode == "demo" && len(accounts) == 0 {
@@ -211,8 +222,8 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 	}
 
 	// Auto-Switch mode (or fallback from failed/low-credit pinned account):
-	// 1) Strictly SKIP any account whose credits do not meet the requirement (11 cr Pro / 30 cr Non-Pro).
-	// 2) Prioritize PRO accounts (11 cr) over Non-Pro (30 cr fallback) when using the 11-credit Hemat preset.
+	// 1) Strictly SKIP any account whose credits do not meet the requirement (10 cr Pro / 30 cr Non-Pro).
+	// 2) Prioritize PRO accounts (10 cr) over Non-Pro (30 cr fallback) when using the 10-credit Hemat preset.
 	// 3) ALWAYS prioritize the account with the HIGHEST remaining credits first!
 	active, _ := qm.store.GetActiveAccount()
 	hasBusyEligible := false
@@ -272,18 +283,23 @@ func (qm *QueueManager) acquireAccountLocked(card Card, tried map[string]bool) (
 			if aiKnown != ajKnown {
 				return aiKnown
 			}
-			// 2) When using the 11-credit Hemat preset, prefer PRO (11 cr) before Non-Pro (30 cr)
+			// 2) When using the 10-credit Hemat preset, prefer PRO (10 cr) before Non-Pro (30 cr)
 			if prefersPro {
 				pi, pj := tierPriority(ai), tierPriority(aj)
 				if pi != pj {
 					return pi < pj
 				}
 			}
-			// 3) ALWAYS pick the account with the HIGHEST remaining credits first!
+			// 3) Prefer fast & stable Mode A (direct bottom composer) accounts over Mode B (Agent panel) accounts!
+			ui, uj := uiModePriority(ai), uiModePriority(aj)
+			if ui != uj {
+				return ui < uj
+			}
+			// 4) ALWAYS pick the account with the HIGHEST remaining credits first!
 			if ai.Credits != aj.Credits {
 				return ai.Credits > aj.Credits
 			}
-			// 4) Tie-breaker: keep active account first if credits are equal
+			// 5) Tie-breaker: keep active account first if credits are equal
 			if ai.ID == active.ID && aj.ID != active.ID {
 				return true
 			}

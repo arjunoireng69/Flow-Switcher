@@ -27,7 +27,7 @@ type ModelPreset struct {
 	DefaultAspectRatio string      `json:"defaultAspectRatio"`
 	RenderResolution   string      `json:"renderResolution"`  // Resolution selected in Flow composer (e.g. 360p)
 	DefaultResolution  string      `json:"defaultResolution"` // Final download resolution (e.g. 720p)
-	DownloadUpscale    bool        `json:"downloadUpscale"`   // Click "720p Resolusi ditingkatkan · 1 kredit" on download
+	DownloadUpscale    bool        `json:"downloadUpscale"`   // Click "720p Resolusi ditingkatkan" on download (0 extra credits)
 	OutputCount        int         `json:"outputCount"`       // Output count in Flow composer (x1)
 	Durations          []int       `json:"durations"`
 	CreditsByDur       map[int]int `json:"creditsByDur"`
@@ -41,6 +41,7 @@ type Account struct {
 	CreditsSynced   bool   `json:"creditsSynced"`
 	CreditResetInfo string `json:"creditResetInfo"`
 	PlanTier        string `json:"planTier"` // "" (auto/unknown) | "pro" | "free"
+	UIMode          string `json:"uiMode"`   // "" (unknown) | "mode_a" (direct composer, fast & stable) | "mode_b" (Agent panel)
 	Notes           string `json:"notes"`
 	Color           string `json:"color"`
 	DebugPort       int    `json:"debugPort"`
@@ -180,9 +181,9 @@ var AccountColors = []string{
 }
 
 // ModelPresets mirrors Google Flow's active video models & exact render/download workflows:
-// 1) Omni 1.2 Flash Hemat (default): Video • Bahan • 9:16 • Render 360p (10 cr) • 10 Dtk • x1 -> Download 720p Resolusi ditingkatkan (+1 cr) = 11 credits total!
+// 1) Omni 1.2 Flash Hemat (default): Video • Bahan • 9:16 • Render 360p (10 cr) • 10 Dtk • x1 -> Download 720p Resolusi ditingkatkan (0 cr) = 10 credits total!
 // 2) Omni 1.2 Flash Native 720p: Video • Bahan • 9:16 • Render 720p (30 cr) • 10 Dtk • x1 -> Download 720p Ukuran asli = 30 credits
-// 3) Veo 3.1 - Lite Hemat: Video • Bahan • 9:16 • Render 360p (10 cr) • 8 Dtk • x1 -> Download 720p Resolusi ditingkatkan (+1 cr) = 11 credits
+// 3) Veo 3.1 - Lite Hemat: Video • Bahan • 9:16 • Render 360p (10 cr) • 8 Dtk • x1 -> Download 720p Resolusi ditingkatkan (0 cr) = 10 credits
 // 4) Veo 3.1 - Lite Asli: Video • Bahan • 9:16 • Render 360p (10 cr) • 8 Dtk • x1 -> Download 360p Ukuran asli = 10 credits
 var ModelPresets = []ModelPreset{
 	{
@@ -192,15 +193,15 @@ var ModelPresets = []ModelPreset{
 		FlowSourceMode:     "Bahan",
 		DefaultDuration:    10,
 		RenderCredits:      10,
-		DownloadCredits:    1,
-		DefaultCredits:     11,
+		DownloadCredits:    0,
+		DefaultCredits:     10,
 		DefaultAspectRatio: "9:16",
 		RenderResolution:   "360p",
 		DefaultResolution:  "720p",
 		DownloadUpscale:    true,
 		OutputCount:        1,
 		Durations:          []int{10},
-		CreditsByDur:       map[int]int{10: 11},
+		CreditsByDur:       map[int]int{10: 10},
 	},
 	{
 		ID:                 "omniflash-1.2-native720",
@@ -226,15 +227,15 @@ var ModelPresets = []ModelPreset{
 		FlowSourceMode:     "Bahan",
 		DefaultDuration:    8,
 		RenderCredits:      10,
-		DownloadCredits:    1,
-		DefaultCredits:     11,
+		DownloadCredits:    0,
+		DefaultCredits:     10,
 		DefaultAspectRatio: "9:16",
 		RenderResolution:   "360p",
 		DefaultResolution:  "720p",
 		DownloadUpscale:    true,
 		OutputCount:        1,
 		Durations:          []int{8},
-		CreditsByDur:       map[int]int{8: 11},
+		CreditsByDur:       map[int]int{8: 10},
 	},
 	{
 		ID:                 "veo-3.1-lite",

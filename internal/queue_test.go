@@ -38,11 +38,11 @@ func TestSequentialQueueAndAutoRotate(t *testing.T) {
 		cards[0].RenderResolution != "360p" ||
 		cards[0].Resolution != "720p" ||
 		!cards[0].DownloadUpscale ||
-		cards[0].CreditsCost != 11 {
+		cards[0].CreditsCost != 10 {
 		t.Fatalf("unexpected default spec: %+v", cards[0])
 	}
 
-	store.AddAccount("Akun A", "a@example.com", 11, "")
+	store.AddAccount("Akun A", "a@example.com", 10, "")
 	store.AddAccount("Akun B", "b@example.com", 150, "")
 
 	store.UpdateSettings(func(s *Settings) {
@@ -237,8 +237,8 @@ func TestProVsNonProCreditRouting(t *testing.T) {
 	freeHigh := store.AddAccount("Free High", "freehigh@example.com", 60, "")
 	_, _ = store.UpdateAccount(freeHigh.ID, func(a *Account) { a.PlanTier = "free"; a.CreditsSynced = true })
 
-	// Pro account with 15 credits: SHOULD BE PRIORITIZED FIRST (only needs 11 cr!)
-	proAcc := store.AddAccount("Pro Acc", "pro@example.com", 15, "")
+	// Pro account with 10 credits: SHOULD BE PRIORITIZED FIRST (only needs 10 cr: 360p 10 cr + 720p upscale 0 cr!)
+	proAcc := store.AddAccount("Pro Acc", "pro@example.com", 10, "")
 	_, _ = store.UpdateAccount(proAcc.ID, func(a *Account) { a.PlanTier = "pro"; a.CreditsSynced = true })
 
 	store.UpdateSettings(func(s *Settings) {
@@ -272,7 +272,7 @@ func TestProVsNonProCreditRouting(t *testing.T) {
 
 	c1, _ := store.GetCard(1)
 	c2, _ := store.GetCard(2)
-	// Card 1 must prioritize Pro account (11 cr), leaving 4 cr; Card 2 must skip freelow (20 < 30) and use freehigh (30 cr)!
+	// Card 1 must prioritize Pro account (10 cr), leaving 0 cr; Card 2 must skip freelow (20 < 30) and use freehigh (30 cr)!
 	if c1.UsedAccountName != "pro@example.com" {
 		t.Fatalf("expected card 1 to prioritize Pro account, got %s", c1.UsedAccountName)
 	}
@@ -281,8 +281,8 @@ func TestProVsNonProCreditRouting(t *testing.T) {
 	}
 	pAfter, _ := store.GetAccountByID(proAcc.ID)
 	fAfter, _ := store.GetAccountByID(freeHigh.ID)
-	if pAfter.Credits != 4 {
-		t.Fatalf("expected Pro account to spend 11 cr (15 -> 4), got %d", pAfter.Credits)
+	if pAfter.Credits != 0 {
+		t.Fatalf("expected Pro account to spend 10 cr (10 -> 0), got %d", pAfter.Credits)
 	}
 	if fAfter.Credits != 30 {
 		t.Fatalf("expected Non-Pro account to spend 30 cr (60 -> 30), got %d", fAfter.Credits)
@@ -458,10 +458,10 @@ func TestGenerateAllSkipsCompletedAndSavedCards(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Only Card 2 should have spent credits (100 - 11 = 89), Card 1 must be untouched!
+	// Only Card 2 should have spent credits (100 - 10 = 90), Card 1 must be untouched!
 	accAfter, _ := store.GetAccountByID(acc.ID)
-	if accAfter.Credits != 89 {
-		t.Fatalf("expected only 1 card resumed (100 -> 89 cr), got %d cr", accAfter.Credits)
+	if accAfter.Credits != 90 {
+		t.Fatalf("expected only 1 card resumed (100 -> 90 cr), got %d cr", accAfter.Credits)
 	}
 	c2, _ := store.GetCard(2)
 	if c2.VideoFileName != "02. Failed Product.mp4" {
@@ -524,7 +524,7 @@ func TestHighestCreditsPrioritySkipLowAndAutoSwitchOnAnyError(t *testing.T) {
 			return GenerationResult{
 				FileName:          outName,
 				LocalPath:         outPath,
-				ActualCreditsCost: 11,
+				ActualCreditsCost: 10,
 			}, nil
 		default:
 			return GenerationResult{}, fmt.Errorf("unexpected account picked: %s", acc.Name)
@@ -619,7 +619,7 @@ func TestCreditErrorDetectionAndBatchAccountSkip(t *testing.T) {
 		}
 		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
 		_ = os.WriteFile(outPath, []byte("fake-mp4"), 0o644)
-		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 11}, nil
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 10}, nil
 	}
 
 	if _, err := qm.EnqueueAllSequential(); err != nil {
@@ -693,7 +693,7 @@ func TestResumePendingFlowProjectNeverDoubleSpends(t *testing.T) {
 		}
 		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
 		_ = os.WriteFile(outPath, []byte("resumed-mp4"), 0o644)
-		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 1}, nil
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 0}, nil
 	}
 
 	// Run 1: must pick accA (owner of existing FlowProjectURL) and stop cleanly without switching to accB!
@@ -776,7 +776,7 @@ func TestGlitchyAccountDeprioritizedForOtherCards(t *testing.T) {
 		}
 		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
 		_ = os.WriteFile(outPath, []byte("ok-mp4"), 0o644)
-		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 11}, nil
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 10}, nil
 	}
 
 	if _, err := qm.EnqueueAllSequential(); err != nil {
@@ -793,5 +793,70 @@ func TestGlitchyAccountDeprioritizedForOtherCards(t *testing.T) {
 	}
 	if glitchyHits != 1 {
 		t.Fatalf("expected glitchy account tried ONCE on Card 1 then deprioritized for Card 2, got %d hits", glitchyHits)
+	}
+}
+
+func TestModeAAccountPrioritizedOverModeB(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	modeBHigh := store.AddAccount("Mode B High", "modeb@example.com", 900, "")
+	modeAMed := store.AddAccount("Mode A Med", "modea@example.com", 10, "")
+	_, _ = store.UpdateAccount(modeBHigh.ID, func(a *Account) {
+		a.Status = "logged_in"
+		a.PlanTier = "pro"
+		a.UIMode = "mode_b"
+		a.CreditsSynced = true
+	})
+	_, _ = store.UpdateAccount(modeAMed.ID, func(a *Account) {
+		a.Status = "logged_in"
+		a.PlanTier = "pro"
+		a.UIMode = "mode_a"
+		a.CreditsSynced = true
+	})
+
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoDownload = true
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img1 := writeDummyTestImage(t, tmp, "A1.png")
+	img2 := writeDummyTestImage(t, tmp, "A2.png")
+	_, _ = store.UpdateCard(1, func(c *Card) { c.ImagePath = img1; c.ProductName = "A1" })
+	_, _ = store.UpdateCard(2, func(c *Card) { c.ImagePath = img2; c.ProductName = "A2" })
+
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		outName, outPath, _ := ReserveOutputFilename(store.GetSettings().DownloadDir, card)
+		_ = os.WriteFile(outPath, []byte("ok-mp4"), 0o644)
+		return GenerationResult{FileName: outName, LocalPath: outPath, ActualCreditsCost: 10}, nil
+	}
+
+	if _, err := qm.EnqueueAllSequential(); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		c2, _ := store.GetCard(2)
+		if !qm.GetStatus().IsRunning && c1.Status == "completed" && c2.Status == "completed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	c1, _ := store.GetCard(1)
+	c2, _ := store.GetCard(2)
+	if c1.UsedAccountName != "modea@example.com" {
+		t.Fatalf("expected Card 1 to prioritize stable Mode A account first, got %q", c1.UsedAccountName)
+	}
+	if c2.UsedAccountName != "modeb@example.com" {
+		t.Fatalf("expected Card 2 to fall back to Mode B after Mode A spent its 10 cr, got %q", c2.UsedAccountName)
 	}
 }

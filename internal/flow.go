@@ -756,6 +756,89 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	}
 	sourceTokensJSON, _ := json.Marshal(sourceTokens)
 
+	// Auto-convert Mode B (Agent panel "Sesi tanpa judul" / bottom Agent toggle) -> Mode A (Direct Bottom Composer):
+	// 1) If right-side Agent panel ("Sesi tanpa judul" / "Untitled session") is open, click its rightmost collapse icon [|>]
+	// 2) If bottom composer is in Agent mode ("Jelaskan tujuan Anda" / "Describe your goal" / active sparkle toggle [role="switch"]),
+	//    click the sparkle toggle to turn Agent Mode OFF -> unlocks direct Mode A ("Video · 360p · 10 dtk · x1" = 10 credits, rock-solid!).
+	var collapseAgentBtn struct {
+		Found bool    `json:"found"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+		const headers = Array.from(document.querySelectorAll('div, header')).filter(el => {
+			const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+			const r = el.getBoundingClientRect();
+			return (t.includes('sesi tanpa judul') || t.includes('untitled session')) &&
+				t.length < 90 && r.height > 24 && r.height < 95 && r.top < 170 && r.left > window.innerWidth * 0.45;
+		});
+		if (headers.length === 0) return { found: false, x: 0, y: 0 };
+		headers.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+		let headerEl = headers[0];
+		for (let i = 0; i < 3 && headerEl; i++) {
+			if (headerEl.querySelectorAll('button, [role="button"]').length >= 2) break;
+			headerEl = headerEl.parentElement;
+		}
+		if (!headerEl) return { found: false, x: 0, y: 0 };
+		const btns = Array.from(headerEl.querySelectorAll('button, [role="button"]')).filter(b => b.getBoundingClientRect().width > 0);
+		if (btns.length < 2) return { found: false, x: 0, y: 0 };
+		// Rightmost button on the "Sesi tanpa judul" header is always the collapse/dock-right [|>] button!
+		btns.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+		const dockBtn = btns[btns.length - 1];
+		const r = dockBtn.getBoundingClientRect();
+		return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	})()`, &collapseAgentBtn))
+	if collapseAgentBtn.Found {
+		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Menutup panel Agen ("Sesi tanpa judul") untuk beralih ke Mode A (stabil)...`})
+		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(collapseAgentBtn.X, collapseAgentBtn.Y))
+		_ = sleepCtx(ctx, 550*time.Millisecond)
+	}
+
+	var agentToggleBtn struct {
+		Found bool    `json:"found"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+		const bodyLow = (document.body ? document.body.innerText : '').toLowerCase();
+		const inBottomAgentMode = bodyLow.includes('jelaskan tujuan anda') ||
+			bodyLow.includes('describe your goal') ||
+			bodyLow.includes('gunakan panel samping') ||
+			bodyLow.includes('use side panel');
+		// Look for an active Agent switch in the bottom composer bar (right next to the submit arrow ->)
+		const switches = Array.from(document.querySelectorAll('button[role="switch"], [role="switch"], button[aria-pressed="true"], button[data-state="checked"], button[data-state="on"]')).filter(el => {
+			const r = el.getBoundingClientRect();
+			if (r.width < 28 || r.width > 120 || r.height < 18 || r.height > 60) return false;
+			if (r.top < window.innerHeight * 0.65 || r.left < window.innerWidth * 0.45) return false;
+			const checked = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked' || el.getAttribute('aria-pressed') === 'true';
+			return checked || inBottomAgentMode;
+		});
+		if (switches.length > 0) {
+			switches.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+			const sw = switches[0];
+			const r = sw.getBoundingClientRect();
+			return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+		}
+		if (!inBottomAgentMode) return { found: false, x: 0, y: 0 };
+		// Fallback: pill-shaped toggle button immediately to the left of the rightmost bottom submit arrow (->)
+		const bottomBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
+			const r = el.getBoundingClientRect();
+			return r.top >= window.innerHeight * 0.72 && r.left >= window.innerWidth * 0.5 && r.width >= 36 && r.width <= 95 && r.height >= 22 && r.height <= 54;
+		});
+		const pillToggle = bottomBtns.find(b => {
+			const r = b.getBoundingClientRect();
+			return r.width / r.height >= 1.35;
+		});
+		if (!pillToggle) return { found: false, x: 0, y: 0 };
+		const r = pillToggle.getBoundingClientRect();
+		return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	})()`, &agentToggleBtn))
+	if agentToggleBtn.Found {
+		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Mematikan toggle Mode Agen (✦ → OFF) agar langsung pakai composer Mode A (360p · 10 kredit)...`})
+		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(agentToggleBtn.X, agentToggleBtn.Y))
+		_ = sleepCtx(ctx, 600*time.Millisecond)
+	}
+
 	// Detect which Flow UI mode is active:
 	// Mode A: Direct Bottom Composer Bar ("Video · 360p · 10 dtk · x1" / SS 1)
 	// Mode B: Right-side Agent Panel ("Sesi tanpa judul" with gear icon -> "Setelan agen" -> "Default video")
@@ -1167,9 +1250,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			_ = sleepCtx(ctx, 180*time.Millisecond)
 		}
 
-		// If Durasi is a Radix [role="slider"], re-read its live value AFTER clicking Bahan/Ratio/360p/x1,
-		// focus it via DOM .focus() (falling back to exact track click if keyboard focus alone didn't move it),
-		// and step cleanly to card.Duration (e.g. 10 dtk = 10 credits)!
+		// If Durasi is a slider (either Radix [role="slider"] OR native input[type="range"]),
+		// ALWAYS read the real visible "Durasi XX Dtk" value AFTER clicking Bahan/Ratio/360p/x1,
+		// focus the slider, and step cleanly with real CDP Arrow keys / proportional track click until it reaches card.Duration (10 Dtk = 10 kredit)!
 		readLiveSliderDur := func() (bool, int, int, int, float64, float64, float64) {
 			var res struct {
 				Found bool    `json:"found"`
@@ -1181,23 +1264,35 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				Y     float64 `json:"y"`
 			}
 			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-				const s = document.querySelector('[role="slider"]');
-				if (!s) return { found: false, cur: -1, min: 0, max: 0, left: 0, width: 0, y: 0 };
-				let cur = parseInt(s.getAttribute('aria-valuenow') || '', 10);
+				const cands = Array.from(document.querySelectorAll('[role="slider"], input[type="range"]')).filter(el => {
+					const r = el.getBoundingClientRect();
+					return r.width > 4 && r.height > 4 && r.top > 20 && r.bottom < window.innerHeight - 10;
+				});
+				if (cands.length === 0) return { found: false, cur: -1, min: 0, max: 0, left: 0, width: 0, y: 0 };
+				const s = cands[cands.length - 1];
+				// Read the REAL visible "Durasi XX Dtk" / "Duration XX s" text first so we never trust a stale synthetic .value!
+				const bodyM = (document.body ? document.body.innerText : '').match(/(?:Durasi|Duration)[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
+				let cur = bodyM ? parseInt(bodyM[1], 10) : NaN;
 				if (Number.isNaN(cur)) {
-					const m = (document.body ? document.body.innerText : '').match(/Durasi[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
-					cur = m ? parseInt(m[1], 10) : -1;
+					cur = parseInt(s.getAttribute('aria-valuenow') || s.value || '', 10);
 				}
-				const mn = parseInt(s.getAttribute('aria-valuemin') || '4', 10);
-				const mx = parseInt(s.getAttribute('aria-valuemax') || '15', 10);
-				const track = (s.parentElement && s.parentElement.getBoundingClientRect().width > 60) ? s.parentElement : s;
+				const mn = parseInt(s.getAttribute('aria-valuemin') || s.getAttribute('min') || '4', 10);
+				const mx = parseInt(s.getAttribute('aria-valuemax') || s.getAttribute('max') || '15', 10);
+				const sr = s.getBoundingClientRect();
+				const track = (sr.width > 60) ? s : ((s.parentElement && s.parentElement.getBoundingClientRect().width > 60) ? s.parentElement : s);
 				const tr = track.getBoundingClientRect();
-				return { found: true, cur, min: Number.isNaN(mn) ? 4 : mn, max: Number.isNaN(mx) ? 15 : mx, left: tr.left, width: tr.width, y: tr.top + tr.height / 2 };
+				return { found: true, cur: Number.isNaN(cur) ? -1 : cur, min: Number.isNaN(mn) ? 4 : mn, max: Number.isNaN(mx) ? 15 : mx, left: tr.left, width: tr.width, y: tr.top + tr.height / 2 };
 			})()`, &res))
 			return res.Found, res.Cur, res.Min, res.Max, res.Left, res.Width, res.Y
 		}
 		if sliderPresent, curDur, minDur, maxDur, trLeft, trWidth, trY := readLiveSliderDur(); sliderPresent && curDur > 0 && curDur != card.Duration {
-			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => { const s = document.querySelector('[role="slider"]'); if (s) s.focus(); })()`, nil))
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const cands = Array.from(document.querySelectorAll('[role="slider"], input[type="range"]')).filter(el => {
+					const r = el.getBoundingClientRect();
+					return r.width > 4 && r.height > 4 && r.top > 20 && r.bottom < window.innerHeight - 10;
+				});
+				if (cands.length > 0) cands[cands.length - 1].focus();
+			})()`, nil))
 			_ = sleepCtx(ctx, 150*time.Millisecond)
 			stepSlider := func() {
 				for step := 0; step < 20 && curDur != card.Duration; step++ {
@@ -1206,7 +1301,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						key = kb.ArrowLeft
 					}
 					_ = chromedp.Run(tabCtx, chromedp.KeyEvent(key))
-					_ = sleepCtx(ctx, 110*time.Millisecond)
+					_ = sleepCtx(ctx, 120*time.Millisecond)
 					_, nextCur, _, _, _, _, _ := readLiveSliderDur()
 					if nextCur <= 0 || nextCur == curDur {
 						break
@@ -1225,7 +1320,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				}
 				targetX := trLeft + trWidth*frac
 				_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(targetX, trY))
-				_ = sleepCtx(ctx, 180*time.Millisecond)
+				_ = sleepCtx(ctx, 200*time.Millisecond)
 				if _, refreshed, _, _, _, _, _ := readLiveSliderDur(); refreshed > 0 {
 					curDur = refreshed
 				}
@@ -2287,7 +2382,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const hasExplicitCreditErr = !isLowWarn && (
 				boxText.includes('kredit tidak cukup') || boxText.includes('not enough credits') ||
 				boxText.includes('insufficient credits') || boxText.includes('kredit anda habis') ||
-				boxText.includes('out of credits') || boxText.includes('spark_off')
+				boxText.includes('out of credits')
 			);
 			if (hasExplicitCreditErr) {
 				return { found: false, disabled: true, insufficientCr: true, label: 'credit_block', x: 0, y: 0 };

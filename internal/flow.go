@@ -547,6 +547,30 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		// then re-measure its viewport bounding rect AFTER scrolling before clicking.
 		enteredProject := false
 		for attempt := 1; attempt <= 4 && !enteredProject; attempt++ {
+			// Step 1-0: Dismiss any Google Flow Home consent / "What's new" popup ("Setuju", "Tidak, terima kasih", "Got it", "Accept", etc.)
+			// that blocks the Project tab & "+ Project baru" card on first visit to the new Home UI!
+			var dismissedPopup string
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+					const r = b.getBoundingClientRect();
+					return r.width > 24 && r.height > 18 && !b.disabled;
+				});
+				// Prefer explicit "Setuju" / "Accept" / "Got it" / "Mengerti" / "Tidak, terima kasih" / "No thanks"
+				const exactTargets = ['setuju', 'saya setuju', 'agree', 'i agree', 'accept', 'accept all', 'got it', 'mengerti', 'oke', 'ok', 'tidak, terima kasih', 'no thanks', 'no, thanks'];
+				for (const target of exactTargets) {
+					const hit = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === target);
+					if (hit) {
+						hit.click();
+						return (hit.innerText || '').trim();
+					}
+				}
+				return '';
+			})()`, &dismissedPopup))
+			if dismissedPopup != "" {
+				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Menutup popup halaman Home ("%s")...`, dismissedPopup)})
+				_ = sleepCtx(ctx, 600*time.Millisecond)
+			}
+
 			// Step 1a: On the new Flow Home UI (SS 1 & SS 2), "Alur cepat" may be active by default,
 			// so "+ Project baru" is NOT mounted until the "Project" / "Projects" tab is clicked!
 			// Note: Material icon text (e.g. "grid_view Project" / "dashboard Project") may precede "Project" in innerText!

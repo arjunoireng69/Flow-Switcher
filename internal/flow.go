@@ -540,8 +540,47 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] Menunggu halaman utama Flow selesai memuat..."})
 		fa.bm.waitFlowLoaded(tabCtx, 18*time.Second)
 
+		// New Flow Home UI (SS 1 & SS 2):
+		// Top has "Halo, ...! Anda ingin membuat apa?" + promo cards + tabs ("Alur cepat" | "Project" | "Academy"),
+		// and the "+ Project baru" / "+ New project" card sits BELOW the fold inside the "Project" tab!
+		// Always ensure the "Project" tab is active, scroll to "+ Project baru" via DOM (never hardcoded screen coordinates!),
+		// then re-measure its viewport bounding rect AFTER scrolling before clicking.
 		enteredProject := false
-		for attempt := 1; attempt <= 3 && !enteredProject; attempt++ {
+		for attempt := 1; attempt <= 4 && !enteredProject; attempt++ {
+			// Step 1a: On the new Flow Home UI (SS 1 & SS 2), "Alur cepat" may be active by default,
+			// so "+ Project baru" is NOT mounted until the "Project" / "Projects" tab is clicked!
+			// Note: Material icon text (e.g. "grid_view Project" / "dashboard Project") may precede "Project" in innerText!
+			var switchedTab string
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				const tabs = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a')).filter(el => {
+					const r = el.getBoundingClientRect();
+					if (r.width < 40 || r.height < 18 || el.disabled) return false;
+					const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+					if (!t || t.length > 36 || t.includes('baru') || t.includes('new')) return false;
+					return t === 'project' || t === 'projects' || t === 'proyek' ||
+						/\bprojects?$/.test(t) || /\bproyek$/.test(t);
+				});
+				if (tabs.length === 0) return '';
+				// Prefer the tightest tab chip matching "Project"
+				tabs.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+				const tab = tabs[0];
+				const active = tab.getAttribute('aria-selected') === 'true' ||
+					tab.getAttribute('aria-pressed') === 'true' ||
+					tab.getAttribute('data-state') === 'active';
+				if (!active) {
+					tab.scrollIntoView({ behavior: 'instant', block: 'center' });
+					tab.click();
+					return (tab.innerText || '').trim().replace(/\s+/g, ' ');
+				}
+				return '';
+			})()`, &switchedTab))
+			if switchedTab != "" {
+				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Klik tab "%s" di halaman utama Flow...`, switchedTab)})
+				_ = sleepCtx(ctx, 700*time.Millisecond)
+			}
+
+			// Step 1b: Locate "+ Project baru" / "+ New project" anywhere in DOM (even below the fold!),
+			// scroll it into the center of the viewport, and measure its exact on-screen coordinates.
 			var projBtn struct {
 				Found    bool    `json:"found"`
 				Disabled bool    `json:"disabled"`
@@ -549,31 +588,67 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				X        float64 `json:"x"`
 				Y        float64 `json:"y"`
 			}
-			_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			findAndScrollProjBtnJS := fmt.Sprintf(`(() => {
 				%s
-				let el = findBySmartSelector(%q);
-				if (!el) {
-					const needles = ['project baru', 'new project', 'proyek baru'];
-					const all = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
-					for (const node of all) {
-						const r = node.getBoundingClientRect();
-						const t = (node.innerText || '').trim().toLowerCase();
-						if (r.width > 40 && r.height > 20 && t.length < 40 && needles.some(n => t.includes(n))) {
-							el = node.closest('button, a, [role="button"]') || node;
-							break;
-						}
-					}
+				const needles = ['project baru', 'new project', 'proyek baru'];
+				const isMatch = (el) => {
+					const t = (el.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase();
+					return t.length > 0 && t.length <= 50 && needles.some(n => t.includes(n));
+				};
+				// Search full DOM regardless of current scroll position (below-the-fold cards included!)
+				let candidates = Array.from(document.querySelectorAll('button, a, [role="button"], div, span')).filter(node => {
+					if (!isMatch(node)) return false;
+					const r = node.getBoundingClientRect();
+					return r.width > 40 && r.height > 18;
+				});
+				let el = null;
+				if (candidates.length > 0) {
+					// Prefer tightest clickable card/button matching "+ Project baru"
+					candidates.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+					const pick = candidates[0];
+					el = pick.closest('button, a, [role="button"]') || pick;
 				}
-				if (!el) return { found: false, disabled: false, text: '', x: 0, y: 0 };
+				if (!el) {
+					el = findBySmartSelector(%q);
+				}
+				if (!el) {
+					// Scroll page/main container down in case the Project grid is lazy-rendered below the promo cards
+					window.scrollBy(0, 600);
+					const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter(d => d.scrollHeight > d.clientHeight + 80 && d.clientHeight > 200);
+					for (const sc of scrollers.slice(0, 4)) sc.scrollTop += 600;
+					return { found: false, disabled: false, text: '', x: 0, y: 0 };
+				}
+				el.dataset.flowNewProjectBtn = '1';
+				el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
 				const r = el.getBoundingClientRect();
 				const style = window.getComputedStyle(el);
 				const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || parseFloat(style.opacity || '1') < 0.4;
-				return { found: true, disabled, text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 30), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-			})()`, smartDomHelperJS, sel.NewProjectButton), &projBtn))
+				return { found: true, disabled, text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 35), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+			})()`, smartDomHelperJS, sel.NewProjectButton)
+
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(findAndScrollProjBtnJS, &projBtn))
+			if projBtn.Found {
+				// Re-measure right after scroll settles so CDP MouseClickXY hits the exact on-screen center!
+				_ = sleepCtx(ctx, 250*time.Millisecond)
+				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+					const el = document.querySelector('[data-flow-new-project-btn="1"]');
+					if (!el) return { found: false, disabled: false, text: '', x: 0, y: 0 };
+					const r = el.getBoundingClientRect();
+					return { found: r.width > 0 && r.height > 0, disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true', text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 35), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+				})()`, &projBtn))
+			}
 
 			if !projBtn.Found || projBtn.Disabled {
+				if attempt == 2 {
+					// Emit concise diagnostic of visible buttons/tabs so we immediately know if Flow changed labels
+					var homeDiag string
+					_ = chromedp.Run(tabCtx, chromedp.Evaluate(`Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a')).map(b => (b.innerText || '').trim().replace(/\s+/g, ' ')).filter(t => t && t.length < 32).slice(0, 14).join(' | ')`, &homeDiag))
+					if homeDiag != "" {
+						fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] Diagnostik halaman Home: " + homeDiag})
+					}
+				}
 				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf("[FLOW] Menunggu tombol '+ Project baru' aktif (percobaan %d)...", attempt)})
-				if err := sleepCtx(ctx, 2500*time.Millisecond); err != nil {
+				if err := sleepCtx(ctx, 2000*time.Millisecond); err != nil {
 					return GenerationResult{}, err
 				}
 				continue
@@ -585,11 +660,10 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			})
 			_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(projBtn.X, projBtn.Y))
 			if attempt >= 2 {
-				_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-					%s
-					const el = findBySmartSelector(%q);
+				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+					const el = document.querySelector('[data-flow-new-project-btn="1"]');
 					if (el) el.click();
-				})()`, smartDomHelperJS, sel.NewProjectButton), nil))
+				})()`, nil))
 			}
 
 			// Wait up to 12s for URL to actually move into /project/ AND finish loading!
@@ -794,49 +868,81 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		_ = sleepCtx(ctx, 550*time.Millisecond)
 	}
 
-	var agentToggleBtn struct {
-		Found bool    `json:"found"`
-		X     float64 `json:"x"`
-		Y     float64 `json:"y"`
-	}
-	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-		const bodyLow = (document.body ? document.body.innerText : '').toLowerCase();
-		const inBottomAgentMode = bodyLow.includes('jelaskan tujuan anda') ||
-			bodyLow.includes('describe your goal') ||
-			bodyLow.includes('gunakan panel samping') ||
-			bodyLow.includes('use side panel');
-		// Look for an active Agent switch in the bottom composer bar (right next to the submit arrow ->)
-		const switches = Array.from(document.querySelectorAll('button[role="switch"], [role="switch"], button[aria-pressed="true"], button[data-state="checked"], button[data-state="on"]')).filter(el => {
-			const r = el.getBoundingClientRect();
-			if (r.width < 28 || r.width > 120 || r.height < 18 || r.height > 60) return false;
-			if (r.top < window.innerHeight * 0.65 || r.left < window.innerWidth * 0.45) return false;
-			const checked = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked' || el.getAttribute('aria-pressed') === 'true';
-			return checked || inBottomAgentMode;
-		});
-		if (switches.length > 0) {
-			switches.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-			const sw = switches[0];
-			const r = sw.getBoundingClientRect();
-			return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	// Step 0B: If bottom composer is in Agent mode ("Gunakan panel samping" / "Use side panel" / "Jelaskan tujuan Anda" / active [role="switch"]),
+	// locate the Agent Mode toggle switch [ ⚪ ✦ ] immediately to the left of the bottom-right submit arrow (→) and click it OFF!
+	for toggleTry := 0; toggleTry < 2; toggleTry++ {
+		var agentToggleBtn struct {
+			Found  bool    `json:"found"`
+			Reason string  `json:"reason"`
+			X      float64 `json:"x"`
+			Y      float64 `json:"y"`
 		}
-		if (!inBottomAgentMode) return { found: false, x: 0, y: 0 };
-		// Fallback: pill-shaped toggle button immediately to the left of the rightmost bottom submit arrow (->)
-		const bottomBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
-			const r = el.getBoundingClientRect();
-			return r.top >= window.innerHeight * 0.72 && r.left >= window.innerWidth * 0.5 && r.width >= 36 && r.width <= 95 && r.height >= 22 && r.height <= 54;
-		});
-		const pillToggle = bottomBtns.find(b => {
-			const r = b.getBoundingClientRect();
-			return r.width / r.height >= 1.35;
-		});
-		if (!pillToggle) return { found: false, x: 0, y: 0 };
-		const r = pillToggle.getBoundingClientRect();
-		return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-	})()`, &agentToggleBtn))
-	if agentToggleBtn.Found {
-		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Mematikan toggle Mode Agen (✦ → OFF) agar langsung pakai composer Mode A (360p · 10 kredit)...`})
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+			const bodyLow = (document.body ? document.body.innerText : '').toLowerCase();
+			const hasPlaceholder = Boolean(document.querySelector('[placeholder*="tujuan" i], [placeholder*="goal" i], [data-placeholder*="tujuan" i], [data-placeholder*="goal" i]'));
+			const inBottomAgentMode = hasPlaceholder ||
+				bodyLow.includes('jelaskan tujuan anda') ||
+				bodyLow.includes('describe your goal') ||
+				bodyLow.includes('gunakan panel samping') ||
+				bodyLow.includes('use side panel');
+
+			// 1) Explicit ARIA/Radix switch or pressed sparkle toggle in the bottom composer
+			const switches = Array.from(document.querySelectorAll('button[role="switch"], [role="switch"], input[type="checkbox"], label, button[aria-pressed="true"], button[data-state="checked"], button[data-state="on"]')).filter(el => {
+				const r = el.getBoundingClientRect();
+				if (r.width < 24 || r.width > 120 || r.height < 16 || r.height > 64) return false;
+				if (r.top < window.innerHeight * 0.65 || r.left < window.innerWidth * 0.40) return false;
+				const checked = el.getAttribute('aria-checked') === 'true' ||
+					el.getAttribute('data-state') === 'checked' ||
+					el.getAttribute('aria-pressed') === 'true' ||
+					(el.tagName === 'INPUT' && el.checked);
+				if (checked) return true;
+				if (inBottomAgentMode && (el.getAttribute('role') === 'switch' || el.tagName === 'LABEL' || el.tagName === 'INPUT')) return true;
+				return false;
+			});
+			if (switches.length > 0) {
+				switches.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+				const sw = switches[0];
+				const r = sw.getBoundingClientRect();
+				return { found: true, reason: 'switch:' + sw.tagName, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+			}
+			if (!inBottomAgentMode) return { found: false, reason: '', x: 0, y: 0 };
+
+			// 2) Geometry-invariant fallback: find the bottom-right submit arrow (→ / arrow_forward) and pick the clickable toggle
+			//    IMMEDIATELY to its left on the same horizontal row ([ ⚙ ] [ ⚪ ✦ ] [ → ])!
+			const allClickables = Array.from(document.querySelectorAll('button, [role="button"], [role="switch"], label, input[type="checkbox"], div[tabindex]')).filter(el => {
+				const r = el.getBoundingClientRect();
+				return r.width >= 20 && r.width <= 120 && r.height >= 20 && r.height <= 64 &&
+					r.top >= window.innerHeight * 0.72 && r.left >= window.innerWidth * 0.45;
+			});
+			const arrowEl = allClickables.find(el => {
+				const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+				return t.includes('arrow_forward') || t.includes('mulai pembuatan') || t.includes('send') || t.includes('kirim') || t.includes('submit');
+			}) || (allClickables.length > 0 ? allClickables.slice().sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0] : null);
+
+			if (arrowEl) {
+				const ar = arrowEl.getBoundingClientRect();
+				const arCy = ar.top + ar.height / 2;
+				const leftNeighbors = allClickables.filter(el => {
+					if (el === arrowEl) return false;
+					const r = el.getBoundingClientRect();
+					const cy = r.top + r.height / 2;
+					return Math.abs(cy - arCy) <= 18 && r.right <= ar.left + 4 && r.right >= ar.left - 45;
+				});
+				if (leftNeighbors.length > 0) {
+					leftNeighbors.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+					const pick = leftNeighbors[0];
+					const r = pick.getBoundingClientRect();
+					return { found: true, reason: 'left_of_arrow:' + pick.tagName, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+				}
+			}
+			return { found: false, reason: '', x: 0, y: 0 };
+		})()`, &agentToggleBtn))
+		if !agentToggleBtn.Found {
+			break
+		}
+		fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Mematikan toggle Mode Agen (✦ → OFF, %s @ %.0f,%.0f) agar langsung pakai Mode A...`, agentToggleBtn.Reason, agentToggleBtn.X, agentToggleBtn.Y)})
 		_ = chromedp.Run(tabCtx, chromedp.MouseClickXY(agentToggleBtn.X, agentToggleBtn.Y))
-		_ = sleepCtx(ctx, 600*time.Millisecond)
+		_ = sleepCtx(ctx, 650*time.Millisecond)
 	}
 
 	// Detect which Flow UI mode is active:
@@ -914,27 +1020,32 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		durTokens := []string{fmt.Sprintf("%d dtk", card.Duration), fmt.Sprintf("%ds", card.Duration), fmt.Sprintf("%d sec", card.Duration)}
 		durTokensJSON, _ := json.Marshal(durTokens)
 
-		// Helper: strictly scope all Mode A popover lookups to the ACTUAL open settings popover
-		// (matching only overlays that contain settings text like video/gambar/image/360p/720p/9:16/16:9/omni/veo/nano banana,
-		// NEVER an unrelated tooltip/dialog and NEVER the left sidebar nav "Video" button!).
+		// Helper: strictly scope all Mode A popover lookups to the ACTUAL open settings popover by DOM semantics
+		// (NEVER hardcoded screen widths/x-offsets so it works at ANY window size or DPI!).
 		const modeAPopoverScopeJS = `
 			const getPopoverButtons = () => {
 				const isSettingsOverlay = (el) => {
 					const r = el.getBoundingClientRect();
-					if (r.width < 120 || r.height < 60 || r.left < 120) return false;
+					if (r.width < 120 || r.height < 60) return false;
+					if (el.closest('nav, aside')) return false;
 					const t = (el.innerText || '').toLowerCase();
-					return t.includes('video') || t.includes('gambar') || t.includes('image') ||
-						t.includes('bahan') || t.includes('ingredients') || t.includes('9:16') ||
-						t.includes('16:9') || t.includes('360p') || t.includes('720p') ||
-						t.includes('omni') || t.includes('veo') || t.includes('nano banana');
+					const score =
+						(t.includes('video') ? 1 : 0) +
+						((t.includes('gambar') || t.includes('image')) ? 1 : 0) +
+						((t.includes('bahan') || t.includes('ingredients') || t.includes('frame')) ? 1 : 0) +
+						((t.includes('9:16') || t.includes('16:9')) ? 1 : 0) +
+						((t.includes('360p') || t.includes('720p')) ? 1 : 0) +
+						((t.includes('omni') || t.includes('veo') || t.includes('nano banana')) ? 1 : 0) +
+						((t.includes('durasi') || t.includes('duration') || t.includes('kredit') || t.includes('credit')) ? 1 : 0);
+					return score >= 2;
 				};
 				const overlays = Array.from(document.querySelectorAll('[data-radix-popper-content-wrapper], [data-radix-menu-content], [role="dialog"], [role="menu"], .cdk-overlay-pane'))
 					.filter(isSettingsOverlay);
 				const scope = overlays.length > 0 ? overlays[overlays.length - 1] : document;
 				return Array.from(scope.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"], [role="combobox"], [role="button"]')).filter(el => {
-					if (el.closest('nav, aside')) return false;
+					if (el.closest('nav, aside, header')) return false;
 					const r = el.getBoundingClientRect();
-					return r.width > 20 && r.height > 16 && r.left >= 150 && r.top > 20 && r.bottom < window.innerHeight - 10 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+					return r.width > 20 && r.height > 16 && r.top > 10 && r.bottom < window.innerHeight - 5 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
 				});
 			};
 		`
@@ -2840,14 +2951,15 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const tailText = bodyText.slice(Math.max(0, bodyText.length - 420));
 			const lowTail = tailText.toLowerCase();
 			const agentStillRunning = tailText.includes('Hentikan') || /\bstop\b/i.test(tailText.slice(Math.max(0, tailText.length - 180)));
-			const agentStartedRender = lowTail.includes('started generating') || lowTail.includes('mulai membuat') ||
+			const hasFailedCardIcons = lowTail.includes('refresh') && lowTail.includes('undo') && lowTail.includes('delete_forever');
+			const agentStartedRender = !hasFailedCardIcons && (
+				lowTail.includes('started generating') || lowTail.includes('mulai membuat') ||
 				lowTail.includes('sedang membuat') || lowTail.includes('generating your') ||
 				lowTail.includes('creating your video') || lowTail.includes('making your video') ||
 				lowTail.includes('membuat video') || lowTail.includes('sedang diproses') ||
 				lowTail.includes('working on') || lowTail.includes('generating a ') ||
-				lowTail.includes('generating the ') ||
-				lowTail.includes('lacak status di sini') || lowTail.includes('track status') ||
-				lowTail.includes('memerlukan beberapa menit') || lowTail.includes('take a few minutes');
+				lowTail.includes('generating the ')
+			);
 
 			// Detect active loading/rendering spinners, progress bars, shimmer/skeleton tiles, or "Membuat/Generating" text in the LEFT workspace!
 			let hasLoadingIndicator = false;
@@ -3007,11 +3119,15 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 
 		tailLowForErr := strings.ToLower(pollState.AgentTail)
-		tailHasFlowErr := hasNewAgentReply && (strings.Contains(tailLowForErr, "terjadi error") ||
+		hasModeAFailedCard := hasNewAgentReply &&
+			strings.Contains(tailLowForErr, "refresh") &&
+			strings.Contains(tailLowForErr, "undo") &&
+			strings.Contains(tailLowForErr, "delete_forever")
+		tailHasFlowErr := hasModeAFailedCard || (hasNewAgentReply && (strings.Contains(tailLowForErr, "terjadi error") ||
 			strings.Contains(tailLowForErr, "terjadi kesalahan") ||
 			strings.Contains(tailLowForErr, "something went wrong") ||
 			strings.Contains(tailLowForErr, "failed to generate") ||
-			strings.Contains(tailLowForErr, "gagal membuat"))
+			strings.Contains(tailLowForErr, "gagal membuat")))
 		isRenderIdle := pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator && pollState.PlayCards <= existingPlayCards
 		if isRenderIdle && (hasNewErrLine || tailHasFlowErr) {
 			errLow := strings.ToLower(strings.TrimSpace(pollState.ErrorBanner))
@@ -3024,7 +3140,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			if bareRetryErrTicks >= 2 {
 				errText := pollState.ErrorBanner
 				if errText == "" {
-					errText = "Terjadi error. Coba lagi."
+					if hasModeAFailedCard {
+						errText = "Kartu render gagal di Google Flow (refresh/undo)"
+					} else {
+						errText = "Terjadi error. Coba lagi."
+					}
 				}
 				// Before switching away from a healthy account on a generic "Terjadi error. Coba lagi." hiccup,
 				// click Flow's own "Coba lagi" / "Try again" button ONCE on the same account (unless it's a hard policy violation)!
@@ -3168,9 +3288,11 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				lastPctChangeAt = time.Now()
 			}
 		}
-		if pollState.AgentStartedRender || pollState.HasLoadingIndicator || pollState.AgentStillRunning {
+		if pollState.HasLoadingIndicator || pollState.AgentStillRunning {
 			sawRenderActive = true
 			lastActiveAt = time.Now()
+		} else if pollState.AgentStartedRender {
+			sawRenderActive = true
 		}
 
 		// Fast fail if Mode A composer remained in Image mode ("Nano Banana" / "Imagen") with zero video activity!
@@ -4038,7 +4160,7 @@ func (fa *FlowAutomation) dismissLowCreditWarningBanner(ctx context.Context, tab
 		const needles = ['hampir habis', 'running low', 'almost out of credits', 'tambah poin ai', 'add ai credits', 'akan direset setiap bulan', 'reset every month', 'reset monthly'];
 		const containers = Array.from(document.querySelectorAll('div, section, aside, [role="alert"], [role="status"]')).filter(el => {
 			const r = el.getBoundingClientRect();
-			if (r.width < 180 || r.height < 40 || r.height > 320 || r.top < 30 || r.top > 380) return false;
+			if (r.width < 180 || r.height < 36 || r.height > 360 || r.top < 10) return false;
 			const t = (el.innerText || '').toLowerCase();
 			if (t.length > 500) return false;
 			return needles.some(n => t.includes(n));

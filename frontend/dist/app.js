@@ -8,7 +8,8 @@
     presets: [],
     flowConfig: {},
     logs: [],
-    detectedChrome: ''
+    detectedChrome: '',
+    upscaler: { ffmpegReady: false, realEsrganReady: false, toolsDir: '' }
   };
 
   let currentNav = 'home'; // 'home' | 'dashboard' | 'accounts' | 'studio'
@@ -316,11 +317,13 @@
     state.flowConfig = boot.flowConfig || {};
     state.logs = boot.logs || [];
     state.detectedChrome = boot.detectedChrome || '';
+    state.upscaler = boot.upscaler || { ffmpegReady: false, realEsrganReady: false, toolsDir: '' };
 
     studioSubTab = state.settings.renderMode === 'manual' ? 'manual' : 'auto';
 
     populateModelDropdown();
     syncControlsFromSettings();
+    renderUpscalerStatus();
     renderCardsGridInitial();
     renderHomeHub();
     renderAccountsPage();
@@ -332,6 +335,10 @@
 
   function bindWailsEvents() {
     if (!window.runtime || !window.runtime.EventsOn) return;
+    window.runtime.EventsOn('upscaler', (st) => {
+      state.upscaler = st || { ffmpegReady: false, realEsrganReady: false };
+      renderUpscalerStatus();
+    });
     window.runtime.EventsOn('accounts', (accounts) => {
       state.accounts = sortAccountsAlpha(accounts);
       renderHomeHub();
@@ -442,6 +449,23 @@
     }
   }
 
+  function renderUpscalerStatus() {
+    const u = state.upscaler || {};
+    const dotFF = document.getElementById('dotFFmpeg');
+    const lblFF = document.getElementById('lblFFmpegStatus');
+    const btnFF = document.getElementById('btnInstallFFmpeg');
+    if (dotFF) dotFF.classList.toggle('ready', Boolean(u.ffmpegReady));
+    if (lblFF) lblFF.textContent = u.ffmpegReady ? 'FFmpeg: Siap' : 'FFmpeg: Belum terpasang';
+    if (btnFF) btnFF.classList.toggle('hidden', Boolean(u.ffmpegReady));
+
+    const dotAI = document.getElementById('dotRealESRGAN');
+    const lblAI = document.getElementById('lblRealESRGANStatus');
+    const btnAI = document.getElementById('btnInstallRealESRGAN');
+    if (dotAI) dotAI.classList.toggle('ready', Boolean(u.realEsrganReady));
+    if (lblAI) lblAI.textContent = u.realEsrganReady ? 'AI Real-ESRGAN: Siap' : 'AI Real-ESRGAN: Belum';
+    if (btnAI) btnAI.classList.toggle('hidden', Boolean(u.realEsrganReady));
+  }
+
   function syncControlsFromSettings() {
     const s = state.settings || {};
     const setTxt = (id, v) => {
@@ -524,6 +548,8 @@
     const preset = getPreset(modelId);
     const selModel = document.getElementById('selModel');
     if (selModel) selModel.value = preset ? preset.id : modelId;
+    const selUp = document.getElementById('selLocalUpscale');
+    if (selUp) selUp.value = s.localUpscaleMode || 'off';
 
     const srcMode = preset?.flowSourceMode || s.defaultSourceMode || 'Bahan';
     const dur = preset?.defaultDuration || s.defaultDuration || 10;
@@ -1529,6 +1555,86 @@
         await patchSettings({ defaultAspectRatio: ratio });
         toast(ratio === '16:9' ? 'Orientasi diset ke Landscape (16:9).' : 'Orientasi diset ke Portrait (9:16).');
       });
+    });
+
+    // Local Hybrid Upscale mode selector & 1-click FFmpeg / AI Real-ESRGAN installers
+    document.getElementById('selLocalUpscale')?.addEventListener('change', async (e) => {
+      const mode = e.target.value || 'off';
+      await patchSettings({ localUpscaleMode: mode });
+      const labels = {
+        off: 'Upscale lokal dimatikan (pakai 720p Flow saja).',
+        ffmpeg_720: 'Upscale lokal: 720p HD Cepat (FFmpeg) aktif.',
+        ffmpeg_1080: 'Upscale lokal: 1080p Full HD Cepat (FFmpeg) aktif.',
+        ai_1080: 'Upscale lokal: 1080p AI Super-Res (Real-ESRGAN + FFmpeg) aktif.'
+      };
+      toast(labels[mode] || 'Mode upscale diperbarui.');
+    });
+
+    document.getElementById('btnInstallFFmpeg')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Mengunduh...';
+      toast('Mengunduh FFmpeg portable (~90 MB), pantau progres di Live Terminal...', 'info');
+      try {
+        const st = await App().InstallFFmpeg();
+        state.upscaler = st || state.upscaler;
+        renderUpscalerStatus();
+        toast('FFmpeg berhasil terpasang! Siap untuk upscale 720p & 1080p.', 'success');
+      } catch (err) {
+        toast(`Gagal install FFmpeg: ${errMsg(err)}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Install FFmpeg';
+      }
+    });
+
+    document.getElementById('btnInstallRealESRGAN')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Mengunduh...';
+      toast('Mengunduh AI Real-ESRGAN (Vulkan GPU), pantau progres di Live Terminal...', 'info');
+      try {
+        const st = await App().InstallRealESRGAN();
+        state.upscaler = st || state.upscaler;
+        renderUpscalerStatus();
+        toast('AI Real-ESRGAN berhasil terpasang! Siap untuk 1080p AI Super-Res.', 'success');
+      } catch (err) {
+        toast(`Gagal install Real-ESRGAN: ${errMsg(err)}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Install AI';
+      }
+    });
+
+    document.getElementById('btnPreviewUpscale')?.addEventListener('click', async (e) => {
+      if (!previewSlot) return;
+      const btn = e.currentTarget;
+      const mode = state.settings.localUpscaleMode && state.settings.localUpscaleMode !== 'off'
+        ? state.settings.localUpscaleMode
+        : 'ffmpeg_1080';
+      btn.disabled = true;
+      btn.textContent = 'Upscaling...';
+      toast(`Memproses upscale lokal (${mode}) pada Kartu #${previewSlot}...`, 'info');
+      try {
+        const updated = await App().UpscaleCardNow(previewSlot, mode);
+        if (updated) {
+          const idx = (state.cards || []).findIndex((c) => c.slot === previewSlot);
+          if (idx !== -1) state.cards[idx] = updated;
+          const v = document.getElementById('previewVideoEl');
+          if (v && updated.videoUrl) {
+            v.src = updated.videoUrl;
+            v.currentTime = 0;
+            v.play().catch(() => {});
+          }
+          patchCardsInPlace();
+        }
+        toast(`Kartu #${previewSlot} berhasil di-upscale lokal!`, 'success');
+      } catch (err) {
+        toast(`Upscale gagal: ${errMsg(err)}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Upscale 1080p';
+      }
     });
 
     // Bulk upload 1-5 images

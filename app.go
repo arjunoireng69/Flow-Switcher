@@ -20,12 +20,13 @@ import (
 )
 
 type App struct {
-	ctx    context.Context
-	store  *internal.Store
-	bm     *internal.BrowserManager
-	flow   *internal.FlowAutomation
-	queue  *internal.QueueManager
-	gemini *internal.GeminiClient
+	ctx      context.Context
+	store    *internal.Store
+	bm       *internal.BrowserManager
+	flow     *internal.FlowAutomation
+	queue    *internal.QueueManager
+	gemini   *internal.GeminiClient
+	upscaler *internal.VideoUpscaler
 
 	logMu  sync.Mutex
 	emitMu sync.Mutex
@@ -49,6 +50,7 @@ func NewApp() *App {
 	a.flow = internal.NewFlowAutomation(a.store, a.bm, a.emit)
 	a.queue = internal.NewQueueManager(a.store, a.bm, a.flow, a.emit)
 	a.gemini = internal.NewGeminiClient()
+	a.upscaler = internal.NewVideoUpscaler(a.store.DataDir, a.emit)
 	return a
 }
 
@@ -105,6 +107,7 @@ type BootstrapState struct {
 	History         []internal.HistoryEntry `json:"history"`
 	Logs            []internal.LogEntry     `json:"logs"`
 	DetectedChrome  string                  `json:"detectedChrome"`
+	Upscaler        internal.UpscalerStatus `json:"upscaler"`
 }
 
 func (a *App) GetState() BootstrapState {
@@ -124,6 +127,7 @@ func (a *App) GetState() BootstrapState {
 		History:         a.store.GetHistory(),
 		Logs:            logsCopy,
 		DetectedChrome:  a.bm.DetectChromeExecutable(),
+		Upscaler:        a.upscaler.Status(),
 	}
 }
 
@@ -797,6 +801,61 @@ func (a *App) DownloadAllCompleted() int {
 		Message: fmt.Sprintf("%d video selesai disimpan ke folder downloads.", count),
 	})
 	return count
+}
+
+// --- Local Hybrid Upscaler (FFmpeg / AI Real-ESRGAN) ---
+
+func (a *App) GetUpscalerStatus() internal.UpscalerStatus {
+	return a.upscaler.Status()
+}
+
+func (a *App) InstallFFmpeg() (internal.UpscalerStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	st, err := a.upscaler.InstallFFmpeg(ctx)
+	a.emit("upscaler", st)
+	return st, err
+}
+
+func (a *App) InstallRealESRGAN() (internal.UpscalerStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	st, err := a.upscaler.InstallRealESRGAN(ctx)
+	a.emit("upscaler", st)
+	return st, err
+}
+
+// UpscaleCardNow runs local FFmpeg or AI Real-ESRGAN upscale immediately on an already-saved card video
+// so the user can test and compare 720p/1080p results without spending Flow credits!
+func (a *App) UpscaleCardNow(slot int, mode string) (internal.Card, error) {
+	card, ok := a.store.GetCard(slot)
+	if !ok || strings.TrimSpace(card.VideoLocalPath) == "" {
+		return card, fmt.Errorf("Kartu #%d belum memiliki video yang tersimpan", slot)
+	}
+	if strings.TrimSpace(mode) == "" || mode == internal.UpscaleModeOff {
+		mode = a.store.GetSettings().LocalUpscaleMode
+		if mode == "" || mode == internal.UpscaleModeOff {
+			mode = internal.UpscaleModeFFmpeg1080
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	if err := a.upscaler.UpscaleVideoFile(ctx, card.VideoLocalPath, mode, card.AspectRatio, func(pct int, msg string) {
+		_, _ = a.store.UpdateCard(slot, func(c *internal.Card) {
+			c.StatusMessage = msg
+		})
+		a.emit("cards", a.store.GetCards())
+	}); err != nil {
+		return card, err
+	}
+
+	updated, _ := a.store.UpdateCard(slot, func(c *internal.Card) {
+		c.VideoURL = fmt.Sprintf("/media/videos/%d?t=%d", slot, time.Now().UnixMilli())
+		c.StatusMessage = "Selesai • Upscale lokal siap"
+	})
+	a.emit("cards", a.store.GetCards())
+	return updated, nil
 }
 
 func (a *App) MediaHandler() http.Handler {

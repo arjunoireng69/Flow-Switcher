@@ -360,6 +360,28 @@
                 <span id="specDownloadText">Download: 720p Resolusi ditingkatkan (gratis / 0 cr)</span>
               </div>
 
+              <div class="field-inline" style="margin-top:10px;">
+                <label for="selLocalUpscale">Upscale Lokal (Hybrid FFmpeg / AI Super-Res)</label>
+                <select id="selLocalUpscale">
+                  <option value="off">Nonaktif (Hanya 720p bawaan Flow)</option>
+                  <option value="ffmpeg_720">720p HD Cepat — FFmpeg (Auto-Fallback &amp; Tajam)</option>
+                  <option value="ffmpeg_1080">1080p Full HD Cepat — FFmpeg (~3 dtk, Siap TikTok/Shopee)</option>
+                  <option value="ai_1080">1080p AI Super-Res — Real-ESRGAN GPU + FFmpeg</option>
+                </select>
+              </div>
+              <div class="upscaler-tools-bar" id="upscalerToolsBar">
+                <div class="upscaler-tool-item">
+                  <span class="upscaler-dot" id="dotFFmpeg"></span>
+                  <span id="lblFFmpegStatus">FFmpeg: Memeriksa...</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnInstallFFmpeg">Install FFmpeg</button>
+                </div>
+                <div class="upscaler-tool-item">
+                  <span class="upscaler-dot" id="dotRealESRGAN"></span>
+                  <span id="lblRealESRGANStatus">AI Real-ESRGAN: Memeriksa...</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnInstallRealESRGAN">Install AI</button>
+                </div>
+              </div>
+
               <div class="setup-actions-foot">
                 <button type="button" class="btn btn-primary btn-sm" id="btnBackToCards">Lanjut ke 10 Kartu Render</button>
               </div>
@@ -532,6 +554,7 @@
         <div class="preview-meta">
           <span id="previewFileName" class="subtle"></span>
           <div class="row-gap">
+            <button type="button" class="btn btn-ghost btn-sm" id="btnPreviewUpscale" title="Jalankan Upscale Lokal (FFmpeg / AI 1080p) pada video ini sekarang">Upscale 1080p</button>
             <button type="button" class="btn btn-ghost btn-sm btn-with-icon" id="btnPreviewFolder" title="Buka folder video yang tersimpan">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>Buka Folder</span>

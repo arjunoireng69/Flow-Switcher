@@ -32,11 +32,12 @@ type batchAccountUsage struct {
 }
 
 type QueueManager struct {
-	store  *Store
-	bm     *BrowserManager
-	flow   *FlowAutomation
-	gemini *GeminiClient
-	emit   EmitFunc
+	store    *Store
+	bm       *BrowserManager
+	flow     *FlowAutomation
+	gemini   *GeminiClient
+	upscaler *VideoUpscaler
+	emit     EmitFunc
 
 	mu                sync.Mutex
 	queue             []int
@@ -64,6 +65,7 @@ func NewQueueManager(store *Store, bm *BrowserManager, flow *FlowAutomation, emi
 		bm:                bm,
 		flow:              flow,
 		gemini:            NewGeminiClient(),
+		upscaler:          NewVideoUpscaler(store.DataDir, emit),
 		emit:              emit,
 		queue:             []int{},
 		runningCancels:    map[int]context.CancelFunc{},
@@ -1101,6 +1103,23 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		if copyFile(res.LocalPath, cachePath) == nil {
 			_ = os.Remove(res.LocalPath)
 			finalPath = cachePath
+		}
+	}
+
+	// Optional Hybrid Local Upscale (FFmpeg 720p/1080p or AI Real-ESRGAN 1080p):
+	// Runs automatically after Flow download finishes so 360p fallbacks become crisp HD and 720p boosts to 1080p Full HD!
+	if !res.IsDemo && qm.upscaler != nil && settings.LocalUpscaleMode != "" && settings.LocalUpscaleMode != UpscaleModeOff {
+		if errUp := qm.upscaler.UpscaleVideoFile(ctx, finalPath, settings.LocalUpscaleMode, card.AspectRatio, func(pct int, msg string) {
+			_, _ = qm.store.UpdateCard(slot, func(c *Card) {
+				c.Progress = pct
+				c.StatusMessage = msg
+			})
+			qm.emit("cards", qm.store.GetCards())
+		}); errUp != nil {
+			qm.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf("[UPSCALE] Kartu #%d dilewati (video asli tetap tersimpan): %v", slot, errUp),
+			})
 		}
 	}
 

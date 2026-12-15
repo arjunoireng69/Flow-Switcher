@@ -1933,3 +1933,33 @@ textarea:focus {
   .setup-two-col { grid-template-columns: 1fr; }
   .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Local Hybrid Upscaler Status Bar */
+.upscaler-tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.upscaler-tool-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+  color: var(--text-muted, #94a3b8);
+}
+.upscaler-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+.upscaler-dot.ready {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.5);
+}

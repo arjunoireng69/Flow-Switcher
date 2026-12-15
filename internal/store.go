@@ -83,6 +83,7 @@ type Settings struct {
 	DefaultOutputCount      int    `json:"defaultOutputCount"`
 	DefaultNativeAudio      bool   `json:"defaultNativeAudio"`
 	DelayBetweenCardsSec    int    `json:"delayBetweenCardsSec"`
+	LocalUpscaleMode        string `json:"localUpscaleMode"` // off | ffmpeg_720 | ffmpeg_1080 | ai_1080
 }
 
 type Card struct {
@@ -364,6 +365,7 @@ func (s *Store) defaultState() PersistentState {
 			DefaultOutputCount:      p.OutputCount,
 			DefaultNativeAudio:      true,
 			DelayBetweenCardsSec:    2,
+			LocalUpscaleMode:        UpscaleModeOff,
 		},
 		History: []HistoryEntry{},
 	}
@@ -427,6 +429,11 @@ func (s *Store) load() {
 	}
 	if s.state.Settings.GeminiStyle == "" {
 		s.state.Settings.GeminiStyle = "ugc"
+	}
+	switch s.state.Settings.LocalUpscaleMode {
+	case UpscaleModeOff, UpscaleModeFFmpeg720, UpscaleModeFFmpeg1080, UpscaleModeAI1080:
+	default:
+		s.state.Settings.LocalUpscaleMode = UpscaleModeOff
 	}
 	// Normalize model to one of the supported Google Flow presets & enforce its exact render/download specs!
 	preset := PresetByID(s.state.Settings.DefaultModel)

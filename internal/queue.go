@@ -993,6 +993,11 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 			break
 		}
 
+		// NEVER auto-switch across 6 healthy accounts when Google Flow rejects a card's product image/prompt for content policy!
+		if err != nil && errors.Is(err, ErrContentPolicy) {
+			break
+		}
+
 		// Auto-switch to another highest-credit account on ANY account/render/upload/timeout/credit error
 		// (never switch if user explicitly canceled or stopped the queue).
 		// Always allow auto-switch when AutoRotateAccount is enabled OR when the card dropdown is set to "Auto-Switch Kredit".
@@ -1000,7 +1005,7 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		stopped := qm.stopRequested
 		qm.mu.Unlock()
 		canAutoSwitch := settings.AutoRotateAccount || card.AccountID == "" || card.AccountID == "auto"
-		if err != nil && !errors.Is(err, ErrEmptyPrompt) && ctx.Err() == nil && !stopped && canAutoSwitch {
+		if err != nil && !errors.Is(err, ErrEmptyPrompt) && !errors.Is(err, ErrContentPolicy) && ctx.Err() == nil && !stopped && canAutoSwitch {
 			isCreditErr := errors.Is(err, ErrInsufficientCredits)
 			if !isCreditErr {
 				// Put glitchy account on a 5-minute deprioritized cooldown so OTHER cards immediately pick healthy accounts first!

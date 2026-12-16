@@ -31,6 +31,7 @@ var (
 	ErrInsufficientCredits = errors.New("kredit Google Flow tidak cukup")
 	ErrEmptyPrompt         = errors.New("prompt video masih kosong")
 	ErrResumePendingVideo  = errors.New("video sudah diproses di Flow (lanjut unduh tanpa ulang agar hemat kredit)")
+	ErrContentPolicy       = errors.New("ditolak filter kebijakan konten Google Flow")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
@@ -355,10 +356,68 @@ type FlowAutomation struct {
 	store *Store
 	bm    *BrowserManager
 	emit  EmitFunc
+
+	projMu             sync.Mutex
+	needFreshProject   map[string]bool   // accountID -> true when previous run errored/stalled so next run opens "+ Project baru"
+	lastGoodProjectURL map[string]string // accountID -> last healthy /project/... URL to reuse directly without creating a new project
 }
 
 func NewFlowAutomation(store *Store, bm *BrowserManager, emit EmitFunc) *FlowAutomation {
-	return &FlowAutomation{store: store, bm: bm, emit: emit}
+	return &FlowAutomation{
+		store:              store,
+		bm:                 bm,
+		emit:               emit,
+		needFreshProject:   map[string]bool{},
+		lastGoodProjectURL: map[string]string{},
+	}
+}
+
+func (fa *FlowAutomation) markProjectHealthy(accID, projURL string) {
+	fa.projMu.Lock()
+	defer fa.projMu.Unlock()
+	if fa.needFreshProject == nil {
+		fa.needFreshProject = map[string]bool{}
+	}
+	if fa.lastGoodProjectURL == nil {
+		fa.lastGoodProjectURL = map[string]string{}
+	}
+	delete(fa.needFreshProject, accID)
+	if strings.Contains(projURL, "/project") {
+		fa.lastGoodProjectURL[accID] = projURL
+	}
+}
+
+func (fa *FlowAutomation) markNeedFreshProject(accID string) {
+	fa.projMu.Lock()
+	defer fa.projMu.Unlock()
+	if fa.needFreshProject == nil {
+		fa.needFreshProject = map[string]bool{}
+	}
+	if fa.lastGoodProjectURL == nil {
+		fa.lastGoodProjectURL = map[string]string{}
+	}
+	fa.needFreshProject[accID] = true
+	delete(fa.lastGoodProjectURL, accID)
+}
+
+func (fa *FlowAutomation) consumeNeedFreshProject(accID string) bool {
+	fa.projMu.Lock()
+	defer fa.projMu.Unlock()
+	if fa.needFreshProject == nil {
+		return false
+	}
+	v := fa.needFreshProject[accID]
+	delete(fa.needFreshProject, accID)
+	return v
+}
+
+func (fa *FlowAutomation) getLastGoodProject(accID string) string {
+	fa.projMu.Lock()
+	defer fa.projMu.Unlock()
+	if fa.lastGoodProjectURL == nil {
+		return ""
+	}
+	return fa.lastGoodProjectURL[accID]
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -461,7 +520,7 @@ function clickByTextCandidates(list) {
 }
 `
 
-func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc Account, onProgress ProgressFunc) (GenerationResult, error) {
+func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc Account, onProgress ProgressFunc) (genRes GenerationResult, retErr error) {
 	cfg := fa.store.GetFlowConfig()
 	sel := cfg.Selectors
 	settings := fa.store.GetSettings()
@@ -474,6 +533,16 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 	defer cleanup()
 
 	var currentURL string
+	// Track project health for this account:
+	// - On SUCCESS -> remember this /project/... URL so the next video reuses the SAME composer box without opening "+ Project baru"!
+	// - On ANY error/stall -> flag needFreshProject so the next run cleanly opens "+ Project baru"!
+	defer func() {
+		if retErr != nil {
+			fa.markNeedFreshProject(acc.ID)
+		} else if strings.Contains(currentURL, "/project") {
+			fa.markProjectHealthy(acc.ID, currentURL)
+		}
+	}()
 	if err := chromedp.Run(tabCtx, chromedp.Location(&currentURL)); err != nil {
 		return GenerationResult{}, fmt.Errorf("gagal membaca tab Chrome: %w", err)
 	}
@@ -515,26 +584,73 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		fa.emit("cards", fa.store.GetCards())
 	}
 
-	// Step 1: Strictly ensure we are INSIDE a Flow project (/project/...) with the prompt composer ready!
-	// Never proceed to upload/prompt while still on https://flow.google.com/ home page.
-	onProgress(16, "Menyiapkan Project baru di Google Flow...")
+	// Step 1: Reuse the current healthy /project/... tab directly (returning straight to "Apa yang ingin Anda buat?")
+	// whenever the previous video succeeded! ONLY open "+ Project baru" if this is the first video on the account,
+	// OR if the previous run errored/stalled, OR if the prompt composer box is missing.
+	onProgress(16, "Menyiapkan kotak prompt Google Flow...")
 	_ = chromedp.Run(tabCtx, chromedp.Location(&currentURL))
 
+	needFresh := fa.consumeNeedFreshProject(acc.ID)
 	var inProject bool
 	_ = chromedp.Run(tabCtx, chromedp.Evaluate(`location.pathname.includes('/project')`, &inProject))
 
+	if inProject && needFresh {
+		// Previous run on this account errored or stalled -> go back to Flow Home and open a clean "+ Project baru"!
+		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Project sebelumnya sempat kendala/macet — kembali ke Home untuk buka "+ Project baru" bersih...`})
+		flowHome := cfg.FlowURL
+		if flowHome == "" {
+			flowHome = "https://flow.google.com"
+		}
+		_ = chromedp.Run(tabCtx, chromedp.Navigate(flowHome))
+		_ = sleepCtx(ctx, 1200*time.Millisecond)
+		inProject = false
+	} else if !inProject && !needFresh {
+		// If this account already has a healthy project URL from a prior succeeded video, jump straight back into it!
+		if savedProj := fa.getLastGoodProject(acc.ID); savedProj != "" {
+			fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Kembali ke project aktif sebelumnya (tanpa buat Project baru)...`})
+			_ = chromedp.Run(tabCtx, chromedp.Navigate(savedProj))
+			fa.bm.waitFlowLoaded(tabCtx, 12*time.Second)
+			_ = sleepCtx(ctx, 900*time.Millisecond)
+			_ = chromedp.Run(tabCtx, chromedp.Location(&currentURL))
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`location.pathname.includes('/project')`, &inProject))
+		}
+	}
+
 	if inProject {
-		// Already inside a project (e.g. Kartu #2 after Kartu #1 finished):
-		// wait briefly and clear any previously attached image chip so this card gets a clean upload.
+		// Dismiss any leftover download menu/popover & verify the prompt composer is actually visible and ready!
+		_ = chromedp.Run(tabCtx, chromedp.KeyEvent(kb.Escape))
+		_ = sleepCtx(ctx, 200*time.Millisecond)
+		var hasComposer bool
+		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`Boolean(document.querySelector("textarea, [contenteditable='true'], [contenteditable='plaintext-only'], [data-slate-editor='true'], [role='textbox']"))`, &hasComposer))
+		if !hasComposer {
+			fa.emit("log", LogEntry{Level: "warn", Message: `[FLOW] Kotak prompt tidak ditemukan di project aktif — kembali ke Home untuk buka "+ Project baru"...`})
+			flowHome := cfg.FlowURL
+			if flowHome == "" {
+				flowHome = "https://flow.google.com"
+			}
+			_ = chromedp.Run(tabCtx, chromedp.Navigate(flowHome))
+			_ = sleepCtx(ctx, 1200*time.Millisecond)
+			inProject = false
+		}
+	}
+
+	if inProject {
+		// Already inside a healthy project (e.g. Kartu #2 after Kartu #1 succeeded):
+		// stay right here, clear ANY leftover attached image chip (aria-label OR text "close"/"×") so two products NEVER blend,
+		// and jump straight to "Apa yang ingin Anda buat?"!
+		fa.emit("log", LogEntry{Level: "info", Message: `[FLOW] Lanjut di project aktif — langsung kembali ke kotak "Apa yang ingin Anda buat?" (tanpa buka Project baru).`})
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-			const clearBtns = Array.from(document.querySelectorAll('button[aria-label*="hapus" i], button[aria-label*="remove" i], button[aria-label*="delete" i], button[aria-label*="tutup" i], button[aria-label*="close" i]'))
-				.filter(b => {
-					const r = b.getBoundingClientRect();
-					return r.width > 0 && r.height > 0 && r.top > window.innerHeight * 0.55;
-				});
+			const clearBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+				const r = b.getBoundingClientRect();
+				if (r.width <= 0 || r.height <= 0 || r.width > 56 || r.height > 56 || r.top < window.innerHeight * 0.55) return false;
+				const lbl = (b.getAttribute('aria-label') || '').trim().toLowerCase();
+				const txt = (b.innerText || '').trim().toLowerCase();
+				return lbl.includes('hapus') || lbl.includes('remove') || lbl.includes('delete') || lbl.includes('tutup') || lbl.includes('close') ||
+					txt === 'close' || txt === '×' || txt === 'x';
+			});
 			clearBtns.forEach(b => b.click());
 		})()`, nil))
-		_ = sleepCtx(ctx, 500*time.Millisecond)
+		_ = sleepCtx(ctx, 400*time.Millisecond)
 	} else {
 		// Wait up to 18s for Flow home page "M e m u a t ..." to completely finish before clicking "+ Project baru"
 		fa.emit("log", LogEntry{Level: "info", Message: "[FLOW] Menunggu halaman utama Flow selesai memuat..."})
@@ -1004,6 +1120,28 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			_, _ = fa.store.UpdateAccount(acc.ID, func(a *Account) { a.UIMode = "mode_a" })
 			fa.emit("accounts", fa.store.GetAccounts())
 		}
+		// Fast-path when reusing a healthy project: if the composer pill ALREADY matches Video + renderRes + Duration + Ratio + x1,
+		// skip reopening the settings popover and jump STRAIGHT to image upload & "Apa yang ingin Anda buat?"!
+		lowPill := strings.ToLower(settingsPill.Text)
+		wantRatioIcon := "crop_9_16"
+		if card.AspectRatio == "16:9" {
+			wantRatioIcon = "crop_16_9"
+		}
+		durMatch := strings.Contains(lowPill, fmt.Sprintf("%d dtk", card.Duration)) ||
+			strings.Contains(lowPill, fmt.Sprintf("%ds", card.Duration)) ||
+			strings.Contains(lowPill, fmt.Sprintf("%d sec", card.Duration))
+		pillAlreadyExact := inProject &&
+			strings.Contains(lowPill, "video") &&
+			!strings.Contains(lowPill, "nano banana") &&
+			!strings.Contains(lowPill, "imagen") &&
+			strings.Contains(lowPill, strings.ToLower(renderRes)) &&
+			durMatch &&
+			strings.Contains(lowPill, "x1") &&
+			(strings.Contains(lowPill, wantRatioIcon) || strings.Contains(lowPill, strings.ToLower(card.AspectRatio)))
+
+		if pillAlreadyExact {
+			fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Setelan composer sudah sesuai ("%s") — langsung ke upload & kotak prompt!`, settingsPill.Text)})
+		} else {
 		// --- MODE A: Direct Bottom Composer Settings Popover (SS 1) ---
 		// Exact workflow: Video -> Bahan -> 9:16 -> Model (Omni 1.2 Flash) -> 360p -> Durasi (10 Dtk slider/pill) -> x1
 		onProgress(22, fmt.Sprintf("Mengatur Flow: Video • %s • %s • %s • %ddtk • x1...", sourceMode, card.AspectRatio, renderRes, card.Duration))
@@ -1602,6 +1740,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		}
 		if appliedSummary != "" {
 			fa.emit("log", LogEntry{Level: "success", Message: fmt.Sprintf("[FLOW] Setelan Video aktif: %s", appliedSummary)})
+		}
 		}
 	} else {
 		// --- MODE B: "Sesi tanpa judul" Agent Panel -> Setelan agen -> Default video ---
@@ -2963,6 +3102,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			AgentTail           string   `json:"agentTail"`
 			ErrorBanner         string   `json:"errorBanner"`
 			ErrorCount          int      `json:"errorCount"`
+			FailedCardText      string   `json:"failedCardText"`
 		}
 		_ = chromedp.Run(tabCtx, chromedp.Evaluate(fmt.Sprintf(`(() => {
 			%s
@@ -3099,8 +3239,35 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			const errorBanner = descErrLines.length > 0
 				? descErrLines[descErrLines.length - 1]
 				: (errLines.length > 0 ? errLines[errLines.length - 1] : '');
+			// If a Mode A failed card (refresh + undo + delete_forever) is visible, extract its EXACT inner message
+			// (e.g. "Kami mendapati aktivitas yang tidak biasa..." vs "Konten ini melanggar kebijakan...")!
+			let failedCardText = '';
+			if (hasFailedCardIcons) {
+				const delNodes = Array.from(document.querySelectorAll('button, [role="button"], span, i')).filter(el => {
+					const t = (el.textContent || '').trim().toLowerCase();
+					return t === 'delete_forever';
+				});
+				for (let idx = delNodes.length - 1; idx >= 0; idx--) {
+					let cur = delNodes[idx].parentElement;
+					for (let i = 0; i < 8 && cur; i++) {
+						const r = cur.getBoundingClientRect();
+						if (r.width >= 100 && r.height >= 80 && r.width <= 720 && r.height <= 800) {
+							const raw = (cur.innerText || '')
+								.replace(/\b(refresh|undo|delete_forever|warning|error|report_problem)\b/gi, ' ')
+								.replace(/\s+/g, ' ')
+								.trim();
+							if (raw.length > 4) {
+								failedCardText = raw.slice(0, 220);
+								break;
+							}
+						}
+						cur = cur.parentElement;
+					}
+					if (failedCardText) break;
+				}
+			}
 			const agentTail = tailText.replace(/\s+/g, ' ').trim().slice(-200);
-			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, hasLoadingIndicator, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length };
+			return { videos, playCards, generatingCards, dlBtnCount, thumbUpCount, flowPct, agentStillRunning, agentStartedRender, hasLoadingIndicator, agentAskingConfirm, agentTail, errorBanner, errorCount: errLines.length, failedCardText };
 		})()`, flowErrorMatchJS), &pollState))
 
 		// ALWAYS check NEW credit errors & Flow error banners BEFORE autoReply so we NEVER reply to an out-of-credits or errored account,
@@ -3163,6 +3330,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 			}
 			if bareRetryErrTicks >= 2 {
 				errText := pollState.ErrorBanner
+				if hasModeAFailedCard && strings.TrimSpace(pollState.FailedCardText) != "" {
+					errText = strings.TrimSpace(pollState.FailedCardText)
+				}
 				if errText == "" {
 					if hasModeAFailedCard {
 						errText = "Kartu render gagal di Google Flow (refresh/undo)"
@@ -3170,11 +3340,26 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 						errText = "Terjadi error. Coba lagi."
 					}
 				}
-				// Before switching away from a healthy account on a generic "Terjadi error. Coba lagi." hiccup,
-				// click Flow's own "Coba lagi" / "Try again" button ONCE on the same account (unless it's a hard policy violation)!
 				lowErrTxt := strings.ToLower(errText)
-				isPolicyBlock := strings.Contains(lowErrTxt, "melanggar kebijakan") || strings.Contains(lowErrTxt, "violates") || strings.Contains(lowErrTxt, "policy")
-				if !inPageRetryDone && !isPolicyBlock {
+				isPolicyBlock := strings.Contains(lowErrTxt, "melanggar kebijakan") ||
+					strings.Contains(lowErrTxt, "kebijakan") ||
+					strings.Contains(lowErrTxt, "violat") ||
+					strings.Contains(lowErrTxt, "policy") ||
+					strings.Contains(lowErrTxt, "guidelines") ||
+					strings.Contains(lowErrTxt, "pedoman") ||
+					strings.Contains(lowErrTxt, "unsafe") ||
+					strings.Contains(lowErrTxt, "harmful") ||
+					strings.Contains(lowErrTxt, "tidak aman") ||
+					strings.Contains(lowErrTxt, "prohibited") ||
+					strings.Contains(lowErrTxt, "tidak diizinkan") ||
+					strings.Contains(lowErrTxt, "not allowed") ||
+					strings.Contains(lowErrTxt, "sensitive") ||
+					strings.Contains(lowErrTxt, "sensitif")
+				isUnusualActivity := strings.Contains(lowErrTxt, "aktivitas yang tidak biasa") ||
+					strings.Contains(lowErrTxt, "unusual activity")
+				// Before switching away from a healthy account on a generic "Terjadi error. Coba lagi." hiccup,
+				// click Flow's own "Coba lagi" / "Try again" button ONCE on the same account (never on policy or unusual activity)!
+				if !inPageRetryDone && !isPolicyBlock && !isUnusualActivity {
 					var retryBtn struct {
 						Found bool    `json:"found"`
 						X     float64 `json:"x"`
@@ -3207,6 +3392,20 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 					}
 				}
 				clearPendingProject()
+				if isPolicyBlock {
+					fa.emit("log", LogEntry{
+						Level:   "error",
+						Message: fmt.Sprintf("[FILTER KONTEN] Kartu #%d ditolak kebijakan Google Flow: %q — stop tanpa pindah akun (ganti foto/nama produk lalu coba lagi).", card.Slot, errText),
+					})
+					return GenerationResult{}, fmt.Errorf("%w: %s", ErrContentPolicy, errText)
+				}
+				if isUnusualActivity {
+					fa.emit("log", LogEntry{
+						Level:   "warn",
+						Message: fmt.Sprintf("[FLOW] Akun %q kena batas sementara Google Flow (%q) — pindah ke akun sehat lain...", acc.Name, errText),
+					})
+					return GenerationResult{}, fmt.Errorf("Akun dibatasi sementara oleh Flow (aktivitas tidak biasa): %s", errText)
+				}
 				fa.emit("log", LogEntry{
 					Level:   "warn",
 					Message: fmt.Sprintf("[FLOW] Terdeteksi error di layar Flow (%ds, err=%d>%d): %q — batalkan & pindah akun...", int(elapsed.Seconds()), pollState.ErrorCount, existingErrCount, errText),

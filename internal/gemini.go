@@ -287,23 +287,13 @@ func (gc *GeminiClient) callAPI(ctx context.Context, apiKey, model string, reqBo
 }
 
 func cleanProductHintForAI(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(
-		"mall inline badge", " ",
-		"Mall inline badge", " ",
-		"MALL INLINE BADGE", " ",
-		"fbs-logo-sg-my-th-ph", " ",
-		"FBS-LOGO-SG-MY-TH-PH", " ",
-	)
-	s = replacer.Replace(s)
-	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	return CleanProductTitleForPrompt(raw)
 }
 
 // GenerateProductAndPromptForImage reads BOTH the uploaded product image AND the optional user-entered
-// product name/title (productHint) so Gemini Vision produces an accurate, non-hallucinated motion prompt.
+// product name/title (productHint) so Gemini Vision produces an accurate, non-hallucinated visual lock.
+// When the user has a saved MasterPrompt ("Prompt Andalan"), Gemini keeps that MasterPrompt 100% intact
+// and prepends a crisp, image-accurate Subject Lock describing the exact product appearance & usage!
 func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st Settings, imagePath string, duration int, aspectRatio string, productHint ...string) (string, string, error) {
 	if strings.TrimSpace(imagePath) == "" {
 		return "", "", fmt.Errorf("gambar belum diupload di kartu ini")
@@ -321,15 +311,37 @@ func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st
 		hint = cleanProductHintForAI(productHint[0])
 	}
 
+	masterPrompt := strings.TrimSpace(st.MasterPrompt)
+	useHybridMaster := masterPrompt != ""
+
 	sysPrompt := buildGeminiSystemInstruction(st, duration, aspectRatio)
 	userText := "Identify the product name and generate the Image-to-Video motion prompt for this uploaded product image."
-	if hint != "" {
-		userText = fmt.Sprintf("Confirmed product name/title: %q. Analyze BOTH this confirmed product name AND the uploaded product image, then generate an accurate Image-to-Video motion prompt that demonstrates this exact product authentically.", hint)
-	}
-	if strings.EqualFold(st.GeminiLanguage, "id") {
-		userText = "Identifikasi nama produk singkat dan buat prompt gerakan Image-to-Video untuk gambar produk yang diupload ini."
+	if useHybridMaster {
+		sysPrompt = `You are a visual product analyst for Google Flow Image-to-Video.
+Inspect the uploaded product image (and the user's product title if provided) and return TWO lines:
+1) PRODUCT: a clean, short product name (2 to 6 words, no promo/badge junk).
+2) PROMPT: ONE concise 1-to-2 sentence visual Subject Lock (25 to 45 words) describing ONLY the exact physical appearance of the product in the image (exact shape, colors, packaging/bottle/material, visible label details) and how a person naturally holds or uses this exact product.
+
+Rules:
+- Preserve the EXACT product shown in the uploaded reference image — never invent a different item or category.
+- NEVER write resolution labels ("4K", "8K", "UHD", "1080p") or on-screen text/logos.
+- Output ONLY these two lines with no markdown or extra commentary:
+PRODUCT: <short clean product name>
+PROMPT: <concise 25-45 word visual appearance & authentic usage lock>`
 		if hint != "" {
-			userText = fmt.Sprintf("Nama/judul produk dari user: %q. Analisis KEDUANYA (nama produk ini DAN gambar produk yang diupload), lalu buat prompt gerakan Image-to-Video yang akurat sesuai fungsi asli produk tersebut.", hint)
+			userText = fmt.Sprintf("Confirmed product title: %q. Analyze BOTH this title AND the uploaded image to write the exact visual Subject Lock.", hint)
+		} else {
+			userText = "Analyze the uploaded product image and write the exact visual Subject Lock."
+		}
+	} else {
+		if hint != "" {
+			userText = fmt.Sprintf("Confirmed product name/title: %q. Analyze BOTH this confirmed product name AND the uploaded product image, then generate an accurate Image-to-Video motion prompt that demonstrates this exact product authentically.", hint)
+		}
+		if strings.EqualFold(st.GeminiLanguage, "id") {
+			userText = "Identifikasi nama produk singkat dan buat prompt gerakan Image-to-Video untuk gambar produk yang diupload ini."
+			if hint != "" {
+				userText = fmt.Sprintf("Nama/judul produk dari user: %q. Analisis KEDUANYA (nama produk ini DAN gambar produk yang diupload), lalu buat prompt gerakan Image-to-Video yang akurat sesuai fungsi asli produk tersebut.", hint)
+			}
 		}
 	}
 
@@ -352,7 +364,7 @@ func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st
 			},
 		},
 		GenerationConfig: &geminiGenConfig{
-			Temperature:     0.65,
+			Temperature:     0.5,
 			MaxOutputTokens: 320,
 		},
 	}
@@ -361,8 +373,22 @@ func (gc *GeminiClient) GenerateProductAndPromptForImage(ctx context.Context, st
 	if err != nil {
 		return "", "", err
 	}
-	prod, promptText := parseGeminiProductAndPrompt(rawOut)
-	return prod, promptText, nil
+	prod, visualLock := parseGeminiProductAndPrompt(rawOut)
+	if useHybridMaster && visualLock != "" {
+		cleanName := prod
+		if cleanName == "" {
+			cleanName = hint
+		}
+		baseWithProd := masterPrompt
+		if cleanName != "" && reProductPlaceholder.MatchString(baseWithProd) {
+			baseWithProd = reProductPlaceholder.ReplaceAllString(baseWithProd, cleanName)
+		}
+		if cleanName != "" {
+			return prod, fmt.Sprintf("Subject Lock: The hero product in every frame MUST be the exact %q shown in the uploaded reference image. %s %s", cleanName, visualLock, baseWithProd), nil
+		}
+		return prod, fmt.Sprintf("Subject Lock: %s %s", visualLock, baseWithProd), nil
+	}
+	return prod, visualLock, nil
 }
 
 // GeneratePromptForImage reads a product image and asks Gemini Vision to generate a Flow-ready video prompt.

@@ -324,23 +324,26 @@ func TestReserveFlowNativeFilenameStyle(t *testing.T) {
 
 func TestInjectProductIntoPrompt(t *testing.T) {
 	base := "A 10-second vertical 9:16 promotional commercial video featuring the exact product from the reference image."
-	prod := "6-Layer Muslin Cotton Blanket Toddler Kid"
-	got := InjectProductIntoPrompt(base, prod)
-	want := "A 10-second vertical 9:16 promotional commercial video featuring the exact 6-Layer Muslin Cotton Blanket Toddler Kid product from the reference image."
-	if got != want {
-		t.Fatalf("natural injection mismatch:\ngot:  %q\nwant: %q", got, want)
+	dirtyProd := "mall inline badge 【3-day Delivery】 [SG Stock] 6-Layer Muslin Cotton Blanket"
+	cleanProd := CleanProductTitleForPrompt(dirtyProd)
+	if cleanProd != "6-Layer Muslin Cotton Blanket" {
+		t.Fatalf("expected Shopee junk stripped, got %q", cleanProd)
 	}
-	// Running again must NOT duplicate product name
-	if again := InjectProductIntoPrompt(got, prod); again != got {
+	got := InjectProductIntoPrompt(base, dirtyProd)
+	if !strings.Contains(got, "Subject Lock:") || !strings.Contains(got, cleanProd) || strings.Contains(strings.ToLower(got), "mall inline badge") {
+		t.Fatalf("expected clean Subject Lock with product name, got %q", got)
+	}
+	if !strings.Contains(got, "promotional commercial video") {
+		t.Fatalf("expected MasterPrompt preserved intact, got %q", got)
+	}
+	// Running again must NOT duplicate Subject Lock
+	if again := InjectProductIntoPrompt(got, dirtyProd); again != got {
 		t.Fatalf("expected no duplicate injection, got %q", again)
 	}
-	// Placeholder support
-	if ph := InjectProductIntoPrompt("Showcase {produk} in daylight", prod); ph != "Showcase "+prod+" in daylight" {
+	// Placeholder support keeps user's MasterPrompt structure intact
+	ph := InjectProductIntoPrompt("Showcase {produk} in daylight", dirtyProd)
+	if !strings.Contains(ph, "Subject Lock:") || !strings.Contains(ph, "Showcase "+cleanProd+" in daylight") {
 		t.Fatalf("placeholder mismatch: %q", ph)
-	}
-	// Generic prompt prefix fallback
-	if gen := InjectProductIntoPrompt("Slow cinematic orbit shot.", prod); gen != "Product: "+prod+". Slow cinematic orbit shot." {
-		t.Fatalf("prefix mismatch: %q", gen)
 	}
 }
 
@@ -858,5 +861,54 @@ func TestModeAAccountPrioritizedOverModeB(t *testing.T) {
 	}
 	if c2.UsedAccountName != "modeb@example.com" {
 		t.Fatalf("expected Card 2 to fall back to Mode B after Mode A spent its 10 cr, got %q", c2.UsedAccountName)
+	}
+}
+
+func TestContentPolicyStopsImmediatelyWithoutSwitchingAccounts(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+	flow := NewFlowAutomation(store, bm, emit)
+	qm := NewQueueManager(store, bm, flow, emit)
+
+	for _, email := range []string{"acc1@example.com", "acc2@example.com", "acc3@example.com"} {
+		a := store.AddAccount(email, email, 100, "")
+		_, _ = store.UpdateAccount(a.ID, func(ac *Account) {
+			ac.Status = "logged_in"
+			ac.PlanTier = "pro"
+			ac.CreditsSynced = true
+		})
+	}
+	store.UpdateSettings(func(s *Settings) {
+		s.Mode = "live"
+		s.RenderMode = "auto"
+		s.MaxParallel = 1
+		s.AutoRotateAccount = true
+		s.DelayBetweenCardsSec = 0
+	})
+
+	img := writeDummyTestImage(t, tmp, "KidsToothpaste.png")
+	_, _ = store.UpdateCard(1, func(c *Card) { c.ImagePath = img; c.ProductName = "Kids Toothpaste" })
+
+	attempts := 0
+	qm.runGenOverride = func(ctx context.Context, card Card, acc Account, onProgress func(int, string)) (GenerationResult, error) {
+		attempts++
+		return GenerationResult{}, fmt.Errorf("%w: Konten ini mungkin melanggar kebijakan kami", ErrContentPolicy)
+	}
+
+	if _, err := qm.EnqueueSingle(1); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, _ := store.GetCard(1)
+		if !qm.GetStatus().IsRunning && c1.Status == "error" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected ErrContentPolicy to stop on attempt 1 without burning other accounts, got %d attempts", attempts)
 	}
 }

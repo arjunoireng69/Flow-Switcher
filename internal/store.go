@@ -365,7 +365,7 @@ func (s *Store) defaultState() PersistentState {
 			DefaultOutputCount:      p.OutputCount,
 			DefaultNativeAudio:      true,
 			DelayBetweenCardsSec:    2,
-			LocalUpscaleMode:        UpscaleModeOff,
+			LocalUpscaleMode:        UpscaleModeFFmpeg1080,
 		},
 		History: []HistoryEntry{},
 	}
@@ -433,7 +433,7 @@ func (s *Store) load() {
 	switch s.state.Settings.LocalUpscaleMode {
 	case UpscaleModeOff, UpscaleModeFFmpeg720, UpscaleModeFFmpeg1080, UpscaleModeAI1080:
 	default:
-		s.state.Settings.LocalUpscaleMode = UpscaleModeOff
+		s.state.Settings.LocalUpscaleMode = UpscaleModeFFmpeg1080
 	}
 	// Normalize model to one of the supported Google Flow presets & enforce its exact render/download specs!
 	preset := PresetByID(s.state.Settings.DefaultModel)
@@ -503,30 +503,56 @@ var (
 	reProductPlaceholder = regexp.MustCompile(`(?i)\{(?:produk|product)\}|\[(?:produk|product)\]`)
 	reExactProductPhrase = regexp.MustCompile(`(?i)\bthe exact product\b`)
 	reProdukIniPhrase    = regexp.MustCompile(`(?i)\bproduk ini\b`)
+	reShopeeJunkBadges   = regexp.MustCompile(`(?i)(?:mall\s+inline\s+badge|fbs-logo-[a-z0-9-]+|ready\s+stock(?:\s+sg)?|sg\s+in\s+stock|sg\s+stock|ship(?:s)?\s+(?:in|within)\s+\d+\s*(?:h|hr|hrs|hours?|days?)|3-day\s+delivery|100%\s+authentic|free\s+gift(?:\s+only)?|worth\s+u\.?p\.?\s*\$?\d+)`)
+	rePromoBrackets      = regexp.MustCompile(`(?i)(?:\[[^\]]*(?:stock|sg|ship|delivery|promo|sale|gift|official|authentic|bundle|ready)[^\]]*\]|【[^】]*】)`)
 )
 
-// InjectProductIntoPrompt weaves the card's ProductName directly into the prompt so Google Flow
-// knows the exact product name (supports {produk}/{product} placeholders, natural phrase injection,
-// or clean prefixing, without ever duplicating if already present).
+// CleanProductTitleForPrompt strips Shopee/marketplace badge spam (e.g. "mall inline badge", "[SG Stock]",
+// "fbs-logo-sg-my-th-ph", "【3-day Delivery】") strictly for prompt injection without altering the saved filename.
+func CleanProductTitleForPrompt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = rePromoBrackets.ReplaceAllString(s, " ")
+	s = reShopeeJunkBadges.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "|", " ")
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	s = strings.Trim(s, " -–—:,./\\[]()【】")
+	if len(s) > 90 {
+		cut := s[:90]
+		if idx := strings.LastIndex(cut, " "); idx > 40 {
+			cut = cut[:idx]
+		}
+		s = strings.TrimSpace(cut)
+	}
+	if s == "" {
+		return strings.TrimSpace(raw)
+	}
+	return s
+}
+
+// InjectProductIntoPrompt preserves the user's MasterPrompt 100% intact while prepending a strong
+// visual subject lock tying Google Flow strictly to BOTH the cleaned product name AND the uploaded reference image.
 func InjectProductIntoPrompt(basePrompt, productName string) string {
 	p := strings.TrimSpace(basePrompt)
-	prod := strings.TrimSpace(productName)
+	prod := CleanProductTitleForPrompt(productName)
 	if prod == "" || p == "" {
 		return p
 	}
-	if reProductPlaceholder.MatchString(p) {
-		return reProductPlaceholder.ReplaceAllString(p, prod)
-	}
-	if strings.Contains(strings.ToLower(p), strings.ToLower(prod)) {
+	if strings.Contains(strings.ToLower(p), "subject lock:") {
 		return p
 	}
-	if loc := reExactProductPhrase.FindStringIndex(p); loc != nil {
-		return p[:loc[0]] + "the exact " + prod + " product" + p[loc[1]:]
+	// Replace explicit placeholders if the user included {produk} / {product} in their MasterPrompt
+	if reProductPlaceholder.MatchString(p) {
+		p = reProductPlaceholder.ReplaceAllString(p, prod)
+	} else if loc := reExactProductPhrase.FindStringIndex(p); loc != nil && !strings.Contains(strings.ToLower(p), strings.ToLower(prod)) {
+		p = p[:loc[0]] + "the exact " + prod + " product" + p[loc[1]:]
+	} else if loc := reProdukIniPhrase.FindStringIndex(p); loc != nil && !strings.Contains(strings.ToLower(p), strings.ToLower(prod)) {
+		p = p[:loc[0]] + "produk " + prod + " ini" + p[loc[1]:]
 	}
-	if loc := reProdukIniPhrase.FindStringIndex(p); loc != nil {
-		return p[:loc[0]] + "produk " + prod + " ini" + p[loc[1]:]
-	}
-	return fmt.Sprintf("Product: %s. %s", prod, p)
+	lock := fmt.Sprintf("Subject Lock: The hero product in every frame MUST be the exact %q shown in the uploaded reference image — faithfully preserve its exact shape, color, packaging, label, material, and proportions without redesigning or replacing it.", prod)
+	return lock + " " + p
 }
 
 func (s *Store) syncCardsWithSettingsLocked() {

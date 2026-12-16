@@ -307,6 +307,10 @@ func (a *App) UpdateSettings(st internal.Settings) internal.Settings {
 		if st.DelayBetweenCardsSec >= 0 {
 			cur.DelayBetweenCardsSec = st.DelayBetweenCardsSec
 		}
+		switch st.LocalUpscaleMode {
+		case internal.UpscaleModeOff, internal.UpscaleModeFFmpeg720, internal.UpscaleModeFFmpeg1080, internal.UpscaleModeAI1080:
+			cur.LocalUpscaleMode = st.LocalUpscaleMode
+		}
 	})
 	a.emit("settings", updated)
 	a.emit("cards", a.store.GetCards())

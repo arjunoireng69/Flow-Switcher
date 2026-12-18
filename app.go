@@ -209,6 +209,62 @@ func (a *App) DeleteAccount(id string) (string, error) {
 	return a.store.GetActiveAccountID(), nil
 }
 
+// CleanAccountBrowserData clears Chrome caches (and optionally Flow-specific cookies/site storage
+// without logging out of Google) for a single account.
+func (a *App) CleanAccountBrowserData(id string, clearFlowCookies bool) (map[string]any, error) {
+	acc, ok := a.store.GetAccountByID(id)
+	if !ok {
+		return nil, fmt.Errorf("akun tidak ditemukan")
+	}
+	st := a.queue.GetStatus()
+	if slot := st.AccountWorkers[id]; slot != 0 {
+		return nil, fmt.Errorf(`Akun "%s" sedang dipakai render Kartu #%d — tunggu selesai dulu.`, acc.Name, slot)
+	}
+	freed, ckCount, err := a.bm.CleanAccountCacheAndFlowCookies(id, clearFlowCookies)
+	if err != nil {
+		return nil, err
+	}
+	mb := float64(freed) / 1048576
+	msg := fmt.Sprintf(`[CLEAN] "%s": %.1f MB cache dibersihkan (%d cookie Flow dihapus, login Google tetap aman).`, acc.Name, mb, ckCount)
+	a.emit("log", internal.LogEntry{Level: "success", Message: msg})
+	return map[string]any{
+		"freedBytes":     freed,
+		"freedMB":        mb,
+		"deletedCookies": ckCount,
+		"message":        msg,
+	}, nil
+}
+
+// CleanAllAccountsCache clears Chrome disk caches across all idle accounts cleanly without logging out.
+func (a *App) CleanAllAccountsCache(clearFlowCookies bool) (map[string]any, error) {
+	st := a.queue.GetStatus()
+	accounts := a.store.GetAccounts()
+	var totalFreed int64
+	totalCookies := 0
+	cleaned := 0
+	for _, acc := range accounts {
+		if st.AccountWorkers[acc.ID] != 0 {
+			continue
+		}
+		freed, ck, err := a.bm.CleanAccountCacheAndFlowCookies(acc.ID, clearFlowCookies)
+		if err == nil {
+			totalFreed += freed
+			totalCookies += ck
+			cleaned++
+		}
+	}
+	mb := float64(totalFreed) / 1048576
+	msg := fmt.Sprintf(`[CLEAN] Selesai bersihkan %d akun: %.1f MB cache dihapus (login Google tetap aman).`, cleaned, mb)
+	a.emit("log", internal.LogEntry{Level: "success", Message: msg})
+	return map[string]any{
+		"cleaned":        cleaned,
+		"freedBytes":     totalFreed,
+		"freedMB":        mb,
+		"deletedCookies": totalCookies,
+		"message":        msg,
+	}, nil
+}
+
 // LaunchAccount opens Chrome for login and automatically closes it once Google Flow login succeeds.
 func (a *App) LaunchAccount(id string) error {
 	if err := a.bm.LaunchLoginAndAutoClose(id); err != nil {

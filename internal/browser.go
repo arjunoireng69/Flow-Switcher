@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -1134,4 +1135,99 @@ func (bm *BrowserManager) CloseAccountBrowser(accountID string) {
 	}
 	bm.mu.Unlock()
 	bm.CloseChromeOnly(accountID)
+}
+
+func dirSizeBytes(path string) int64 {
+	var total int64
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// CleanAccountCacheAndFlowCookies clears bloated Chrome cache folders on disk (freeing MB/GB across profiles)
+// and, when clearFlowCookies is true, deletes ONLY cookies & site storage belonging to flow.google.com / labs.google
+// while preserving main Google login cookies (accounts.google.com / .google.com) so the account stays signed in!
+func (bm *BrowserManager) CleanAccountCacheAndFlowCookies(accountID string, clearFlowCookies bool) (int64, int, error) {
+	acc, ok := bm.store.GetAccountByID(accountID)
+	if !ok {
+		return 0, 0, fmt.Errorf("akun tidak ditemukan")
+	}
+
+	deletedCookies := 0
+	if clearFlowCookies {
+		// Connect (launch headless briefly if needed) to delete ONLY Flow-domain cookies & site storage without logging out of Google!
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		wasAlive := IsCDPAlive(acc.DebugPort)
+		if !wasAlive {
+			_ = bm.startChromeProcess(acc, true)
+		}
+		if tabCtx, cleanup, err := bm.connectContext(ctx, accountID, false); err == nil {
+			var cookies []*network.Cookie
+			_ = chromedp.Run(tabCtx, chromedp.ActionFunc(func(c context.Context) error {
+				var errGet error
+				cookies, errGet = network.GetCookies().Do(c)
+				return errGet
+			}))
+			for _, ck := range cookies {
+				dom := strings.ToLower(ck.Domain)
+				// Strictly target ONLY Flow/Labs subdomains — NEVER delete root ".google.com" or "accounts.google.com" auth cookies!
+				if strings.Contains(dom, "flow.google") || strings.Contains(dom, "labs.google") {
+					if errDel := chromedp.Run(tabCtx, network.DeleteCookies(ck.Name).WithDomain(ck.Domain).WithPath(ck.Path)); errDel == nil {
+						deletedCookies++
+					}
+				}
+			}
+			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+				try {
+					if (location.hostname.includes('flow.google') || location.hostname.includes('labs.google')) {
+						localStorage.clear();
+						sessionStorage.clear();
+						if (window.caches && caches.keys) {
+							caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
+						}
+					}
+				} catch {}
+			})()`, nil))
+			cleanup()
+		}
+		cancel()
+	}
+
+	// Ensure Chrome is completely closed before removing disk cache directories so Windows never hits file locks!
+	bm.CloseAccountBrowser(accountID)
+	time.Sleep(350 * time.Millisecond)
+
+	cacheDirs := []string{
+		filepath.Join(acc.ProfileDir, "Default", "Cache"),
+		filepath.Join(acc.ProfileDir, "Default", "Code Cache"),
+		filepath.Join(acc.ProfileDir, "Default", "GPUCache"),
+		filepath.Join(acc.ProfileDir, "Default", "DawnGraphiteCache"),
+		filepath.Join(acc.ProfileDir, "Default", "DawnWebGPUCache"),
+		filepath.Join(acc.ProfileDir, "Default", "GrShaderCache"),
+		filepath.Join(acc.ProfileDir, "Default", "ShaderCache"),
+		filepath.Join(acc.ProfileDir, "Default", "Service Worker", "CacheStorage"),
+		filepath.Join(acc.ProfileDir, "Default", "Service Worker", "ScriptCache"),
+		filepath.Join(acc.ProfileDir, "ShaderCache"),
+		filepath.Join(acc.ProfileDir, "GrShaderCache"),
+		filepath.Join(acc.ProfileDir, "Crashpad", "reports"),
+	}
+	if clearFlowCookies {
+		cacheDirs = append(cacheDirs,
+			filepath.Join(acc.ProfileDir, "Default", "IndexedDB", "https_flow.google.com_0.indexeddb.leveldb"),
+			filepath.Join(acc.ProfileDir, "Default", "IndexedDB", "https_labs.google_0.indexeddb.leveldb"),
+		)
+	}
+
+	var freed int64
+	for _, dir := range cacheDirs {
+		if _, err := os.Stat(dir); err == nil {
+			freed += dirSizeBytes(dir)
+			_ = os.RemoveAll(dir)
+		}
+	}
+	return freed, deletedCookies, nil
 }

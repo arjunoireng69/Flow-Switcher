@@ -1008,9 +1008,14 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 		if err != nil && !errors.Is(err, ErrEmptyPrompt) && !errors.Is(err, ErrContentPolicy) && ctx.Err() == nil && !stopped && canAutoSwitch {
 			isCreditErr := errors.Is(err, ErrInsufficientCredits)
 			if !isCreditErr {
-				// Put glitchy account on a 5-minute deprioritized cooldown so OTHER cards immediately pick healthy accounts first!
+				// Put flagged/glitchy account on cooldown so healthy accounts run first;
+				// accounts hit by Google's "unusual activity" rest for 60m to avoid worsening the flag!
+				coolDur := 5 * time.Minute
+				if errors.Is(err, ErrUnusualActivity) {
+					coolDur = 60 * time.Minute
+				}
 				qm.mu.Lock()
-				qm.errorCooldownUntil[acc.ID] = time.Now().Add(5 * time.Minute)
+				qm.errorCooldownUntil[acc.ID] = time.Now().Add(coolDur)
 				qm.mu.Unlock()
 				genericErrSwitches++
 				if genericErrSwitches > 5 {
@@ -1025,6 +1030,14 @@ func (qm *QueueManager) runCardWorker(job launchedJob) {
 			}
 			if settings.Mode == "live" && qm.bm != nil && !acc.IsVirtual {
 				qm.bm.CloseChromeOnly(acc.ID)
+				if errors.Is(err, ErrUnusualActivity) {
+					if freed, _, cleanErr := qm.bm.CleanAccountCacheAndFlowCookies(acc.ID, false); cleanErr == nil && freed > 0 {
+						qm.emit("log", LogEntry{
+							Level:   "info",
+							Message: fmt.Sprintf(`[CLEAN] Cache profil Chrome "%s" dibersihkan otomatis (%.1f MB).`, acc.Name, float64(freed)/1048576),
+						})
+					}
+				}
 			}
 			if isCreditErr {
 				qm.emit("log", LogEntry{

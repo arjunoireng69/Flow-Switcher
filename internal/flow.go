@@ -32,6 +32,7 @@ var (
 	ErrEmptyPrompt         = errors.New("prompt video masih kosong")
 	ErrResumePendingVideo  = errors.New("video sudah diproses di Flow (lanjut unduh tanpa ulang agar hemat kredit)")
 	ErrContentPolicy       = errors.New("ditolak filter kebijakan konten Google Flow")
+	ErrUnusualActivity     = errors.New("akun dibatasi sementara oleh Flow (aktivitas tidak biasa)")
 	invalidFileCharsRe     = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
@@ -663,28 +664,31 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		// then re-measure its viewport bounding rect AFTER scrolling before clicking.
 		enteredProject := false
 		for attempt := 1; attempt <= 4 && !enteredProject; attempt++ {
-			// Step 1-0: Dismiss any Google Flow Home consent / "What's new" popup ("Setuju", "Tidak, terima kasih", "Got it", "Accept", etc.)
-			// that blocks the Project tab & "+ Project baru" card on first visit to the new Home UI!
-			var dismissedPopup string
-			_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-				const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
-					const r = b.getBoundingClientRect();
-					return r.width > 24 && r.height > 18 && !b.disabled;
-				});
-				// Prefer explicit "Setuju" / "Accept" / "Got it" / "Mengerti" / "Tidak, terima kasih" / "No thanks"
-				const exactTargets = ['setuju', 'saya setuju', 'agree', 'i agree', 'accept', 'accept all', 'got it', 'mengerti', 'oke', 'ok', 'tidak, terima kasih', 'no thanks', 'no, thanks'];
-				for (const target of exactTargets) {
-					const hit = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === target);
-					if (hit) {
-						hit.click();
-						return (hit.innerText || '').trim();
+			// Step 1-0: Dismiss ALL Google Flow Home onboarding tours ("Skip" / "Lewati" on "Welcome to the new Flow homepage 1/3")
+			// AND cookie/consent banners ("Setuju", "Tidak, terima kasih", "Got it", "Accept", etc.) in a quick loop!
+			for dismissPass := 0; dismissPass < 3; dismissPass++ {
+				var dismissedPopup string
+				_ = chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+					const btns = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(b => {
+						const r = b.getBoundingClientRect();
+						return r.width > 20 && r.height > 16 && !b.disabled;
+					});
+					// Prioritize "Skip" / "Lewati" FIRST to immediately close the 1/3 Welcome tour, then cookie/consent buttons
+					const exactTargets = ['skip', 'lewati', 'skip tour', 'lewati tur', 'setuju', 'saya setuju', 'agree', 'i agree', 'accept', 'accept all', 'got it', 'mengerti', 'oke', 'ok', 'tidak, terima kasih', 'no thanks', 'no, thanks'];
+					for (const target of exactTargets) {
+						const hit = btns.find(b => (b.innerText || '').trim().replace(/\s+/g, ' ').toLowerCase() === target);
+						if (hit) {
+							hit.click();
+							return (hit.innerText || '').trim();
+						}
 					}
+					return '';
+				})()`, &dismissedPopup))
+				if dismissedPopup == "" {
+					break
 				}
-				return '';
-			})()`, &dismissedPopup))
-			if dismissedPopup != "" {
-				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Menutup popup halaman Home ("%s")...`, dismissedPopup)})
-				_ = sleepCtx(ctx, 600*time.Millisecond)
+				fa.emit("log", LogEntry{Level: "info", Message: fmt.Sprintf(`[FLOW] Menutup popup/tur halaman Home ("%s")...`, dismissedPopup)})
+				_ = sleepCtx(ctx, 450*time.Millisecond)
 			}
 
 			// Step 1a: On the new Flow Home UI (SS 1 & SS 2), "Alur cepat" may be active by default,
@@ -1448,35 +1452,22 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 
 			let sliderFound = false, sliderCur = -1, sliderX = 0, sliderY = 0;
 			if (!durPicked) {
-				const rangeEl = Array.from(document.querySelectorAll('input[type="range"]')).find(el => {
+				const roleSlider = Array.from(document.querySelectorAll('[role="slider"], input[type="range"]')).find(el => {
 					const r = el.getBoundingClientRect();
-					return r.width > 40 && r.top > 20 && r.bottom < window.innerHeight - 20;
+					return r.width > 4 && r.height > 4 && r.top > 20 && r.bottom < window.innerHeight - 10;
 				});
-				if (rangeEl) {
-					const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-					if (setter) setter.call(rangeEl, String(targetDur));
-					else rangeEl.value = String(targetDur);
-					rangeEl.dispatchEvent(new Event('input', { bubbles: true }));
-					rangeEl.dispatchEvent(new Event('change', { bubbles: true }));
-					durPicked = (rangeEl.value || targetDur) + ' Dtk';
-				} else {
-					const roleSlider = Array.from(document.querySelectorAll('[role="slider"]')).find(el => {
-						const r = el.getBoundingClientRect();
-						return r.width > 4 && r.height > 4 && r.top > 20 && r.bottom < window.innerHeight - 20;
-					});
-					if (roleSlider) {
-						const r = roleSlider.getBoundingClientRect();
-						sliderFound = true;
-						sliderX = r.left + r.width / 2;
-						sliderY = r.top + r.height / 2;
-						const vn = parseInt(roleSlider.getAttribute('aria-valuenow') || '', 10);
+				if (roleSlider) {
+					const r = roleSlider.getBoundingClientRect();
+					sliderFound = true;
+					sliderX = r.left + r.width / 2;
+					sliderY = r.top + r.height / 2;
+					const bodyM = (document.body ? document.body.innerText : '').match(/(?:Durasi|Duration|Length|Panjang)[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
+					if (bodyM) sliderCur = parseInt(bodyM[1], 10);
+					else {
+						const vn = parseInt(roleSlider.getAttribute('aria-valuenow') || roleSlider.value || '', 10);
 						if (!Number.isNaN(vn)) sliderCur = vn;
-						else {
-							const bodyM = (document.body ? document.body.innerText : '').match(/Durasi[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
-							if (bodyM) sliderCur = parseInt(bodyM[1], 10);
-						}
-						if (sliderCur === targetDur) durPicked = targetDur + ' Dtk';
 					}
+					if (sliderCur === targetDur) durPicked = targetDur + ' Dtk';
 				}
 			}
 
@@ -1543,9 +1534,13 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				});
 				if (cands.length === 0) return { found: false, cur: -1, min: 0, max: 0, left: 0, width: 0, y: 0 };
 				const s = cands[cands.length - 1];
-				// Read the REAL visible "Durasi XX Dtk" / "Duration XX s" text first so we never trust a stale synthetic .value!
-				const bodyM = (document.body ? document.body.innerText : '').match(/(?:Durasi|Duration)[^\d]{0,20}(\d{1,2})\s*(?:Dtk|s|sec)/i);
+				// Read the REAL visible "Durasi XX Dtk" / "Duration XX s" / "Length XX s" text first so we never trust a stale synthetic .value!
+				const bodyM = (document.body ? document.body.innerText : '').match(/(?:Durasi|Duration|Length|Panjang)[^\d]{0,24}(\d{1,2})\s*(?:Dtk|s|sec)/i);
 				let cur = bodyM ? parseInt(bodyM[1], 10) : NaN;
+				if (Number.isNaN(cur)) {
+					const pillM = (document.body ? document.body.innerText : '').match(/\b(?:360p|720p)\s*[·•]\s*(\d{1,2})\s*(?:dtk|s|sec)\b/i);
+					if (pillM) cur = parseInt(pillM[1], 10);
+				}
 				if (Number.isNaN(cur)) {
 					cur = parseInt(s.getAttribute('aria-valuenow') || s.value || '', 10);
 				}
@@ -2575,7 +2570,7 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 		%s
 		const promptEl = findMainPromptInput(%q);
 		const pRect = promptEl ? promptEl.getBoundingClientRect() : null;
-		const isBadBtn = (t) => t.includes('koleksi') || t.includes('avatar') || t.includes('moodboard') || t.includes('beberapa') || t.includes('project baru') || t === 'add' || t === '+';
+		const isBadBtn = (t) => t.includes('koleksi') || t.includes('avatar') || t.includes('moodboard') || t.includes('beberapa') || t.includes('project baru') || t === 'add' || t === '+' || t === 'info';
 		const isDisabled = (b) => Boolean(b.disabled) || b.getAttribute('aria-disabled') === 'true';
 
 		// Helper: check whether a candidate button is in the composer region (NOT the left sidebar)
@@ -3402,9 +3397,9 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				if isUnusualActivity {
 					fa.emit("log", LogEntry{
 						Level:   "warn",
-						Message: fmt.Sprintf("[FLOW] Akun %q kena batas sementara Google Flow (%q) — pindah ke akun sehat lain...", acc.Name, errText),
+						Message: fmt.Sprintf("[FLOW] Akun %q kena batas sementara Google Flow (%q) — istirahatkan & pindah ke akun sehat lain...", acc.Name, errText),
 					})
-					return GenerationResult{}, fmt.Errorf("Akun dibatasi sementara oleh Flow (aktivitas tidak biasa): %s", errText)
+					return GenerationResult{}, fmt.Errorf("%w: %s", ErrUnusualActivity, errText)
 				}
 				fa.emit("log", LogEntry{
 					Level:   "warn",
@@ -3529,6 +3524,25 @@ func (fa *FlowAutomation) RunLiveGeneration(ctx context.Context, card Card, acc 
 				Message: fmt.Sprintf("[FLOW] Composer masih di mode Gambar (Nano Banana) setelah %ds (tidak merender video) — batalkan & pindah akun...", int(elapsed.Seconds())),
 			})
 			return GenerationResult{}, fmt.Errorf("Composer Flow masih di mode Gambar (Nano Banana), gagal beralih ke Video")
+		}
+
+		// Fast fail at >=12s if Flow disabled submit by replacing "arrow_forward" with an "info" icon (and nothing is rendering):
+		if !sawRenderActive && elapsed >= 12*time.Second &&
+			pollState.GeneratingCards == 0 && !pollState.HasLoadingIndicator &&
+			pollState.PlayCards <= existingPlayCards && foundVideoSrc == "" &&
+			!strings.Contains(strings.ToLower(pollState.AgentTail), "arrow_forward") &&
+			strings.Contains(strings.ToLower(pollState.AgentTail), " info ") {
+			if liveCr, okLive := fa.bm.RefreshAccountCreditsLive(acc.ID); okLive && liveCr < effectiveCreditsCost {
+				clearPendingProject()
+				fa.bm.CloseChromeOnly(acc.ID)
+				return GenerationResult{}, fmt.Errorf(`%w: akun "%s" hanya tersisa %d kredit (butuh %d cr)`, ErrInsufficientCredits, acc.Name, liveCr, effectiveCreditsCost)
+			}
+			clearPendingProject()
+			fa.emit("log", LogEntry{
+				Level:   "warn",
+				Message: fmt.Sprintf(`[FLOW] Tombol submit Flow terkunci/ikon "info" setelah %ds (%s) — pindah ke akun lain...`, int(elapsed.Seconds()), pollState.AgentTail),
+			})
+			return GenerationResult{}, fmt.Errorf("Flow menonaktifkan tombol Generate (ikon info — kemungkinan durasi/setelan/batas akun)")
 		}
 
 		// Reset stall clock if autoReply just sent a confirmation so Flow gets fresh time to start rendering!

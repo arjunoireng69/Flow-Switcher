@@ -912,3 +912,37 @@ func TestContentPolicyStopsImmediatelyWithoutSwitchingAccounts(t *testing.T) {
 		t.Fatalf("expected ErrContentPolicy to stop on attempt 1 without burning other accounts, got %d attempts", attempts)
 	}
 }
+
+func TestCleanAccountCachePreservesLoginCookies(t *testing.T) {
+	tmp := t.TempDir()
+	store := NewStore(tmp, tmp+"/data")
+	emit := func(event string, data any) {}
+	bm := NewBrowserManager(store, emit)
+
+	acc := store.AddAccount("Clean Test", "clean@example.com", 50, "")
+	cacheFile := filepath.Join(acc.ProfileDir, "Default", "Cache", "data_0")
+	codeCacheFile := filepath.Join(acc.ProfileDir, "Default", "Code Cache", "js", "index")
+	loginCookiesFile := filepath.Join(acc.ProfileDir, "Default", "Network", "Cookies")
+	for _, p := range []string{cacheFile, codeCacheFile, loginCookiesFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 2048), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	freed, _, err := bm.CleanAccountCacheAndFlowCookies(acc.ID, false)
+	if err != nil {
+		t.Fatalf("CleanAccountCacheAndFlowCookies failed: %v", err)
+	}
+	if freed < 4096 {
+		t.Fatalf("expected >= 4096 bytes freed, got %d", freed)
+	}
+	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+		t.Fatalf("expected Cache to be deleted")
+	}
+	if _, err := os.Stat(loginCookiesFile); err != nil {
+		t.Fatalf("expected main Google login Cookies file to remain untouched: %v", err)
+	}
+}

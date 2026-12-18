@@ -803,6 +803,7 @@
                   : `<button type="button" class="btn btn-ghost btn-xs" data-acc-act="manual-use" data-id="${acc.id}">Render Manual</button>`
               }
               <button type="button" class="btn btn-ghost btn-xs" data-acc-act="sync" data-id="${acc.id}">Sync</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-acc-act="clean" data-id="${acc.id}" title="Bersihkan cache &amp; cookie Flow akun ini (tanpa logout Google)">Bersihkan</button>
               ${isLoggedIn ? `<button type="button" class="btn btn-ghost btn-xs" data-acc-act="login" data-id="${acc.id}">Flow</button>` : ''}
             </div>
           </div>
@@ -1398,6 +1399,20 @@
     // Accounts Page actions & search
     document.getElementById('btnAddAccount')?.addEventListener('click', () => openAccountModal());
     document.getElementById('btnSyncAll')?.addEventListener('click', (e) => runSyncAll(e.currentTarget));
+    document.getElementById('btnCleanAllCache')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Membersihkan...';
+      try {
+        const res = await App().CleanAllAccountsCache(false);
+        toast(res?.message || 'Cache semua akun dibersihkan.', 'success');
+      } catch (err) {
+        toast(errMsg(err), 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Bersihkan Cache';
+      }
+    });
     document.getElementById('accSearchInput')?.addEventListener('input', (e) => {
       accSearchQuery = e.target.value || '';
       renderAccountsPage();
@@ -1423,6 +1438,16 @@
           toast(`Sync kredit "${acc.name}"...`);
           const res = await App().CheckAccount(id);
           toast(res.message, res.loggedIn ? 'success' : 'info');
+        } else if (act === 'clean') {
+          actBtn.disabled = true;
+          actBtn.textContent = '...';
+          try {
+            const res = await App().CleanAccountBrowserData(id, true);
+            toast(res?.message || `Cache & cookie Flow "${acc.name}" dibersihkan.`, 'success');
+          } finally {
+            actBtn.disabled = false;
+            actBtn.textContent = 'Bersihkan';
+          }
         } else if (act === 'manual-use') {
           state.activeAccountId = await App().ActivateAccount(id);
           // Assign first empty/idle card to this account and jump into Studio Manual
